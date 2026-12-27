@@ -1069,6 +1069,52 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
         self.assertEqual(data["scorecard"]["score"], 100)
         self.assertFalse(data["scorecard"]["strict_fail"])
 
+    def test_ignore_rules_across_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+
+            def invoke(module, *flags):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    code = module.main([tmp, "--strict", *flags])
+                return code, output.getvalue()
+
+            ci_ids = {item["rule"] for item in audit_ci.audit_repo(root)["findings"]}
+            self.assertIn("missing-timeout-minutes", ci_ids)
+            flags = ["--ignore-rule", ", ".join(sorted(ci_ids)), "--ignore-rule", "fixed-sleep"]
+            for module in (audit_ci, audit_tests, greenlight):
+                with self.subTest(module=module.__name__):
+                    self.assertEqual(invoke(module)[0], 1)
+                    code, report = invoke(module, *flags)
+                    self.assertEqual(code, 0, report)
+                    self.assertNotIn("fixed-sleep", report)
+                    self.assertNotIn("missing-timeout-minutes", report)
+                    code, raw = invoke(module, *flags, "--json")
+                    self.assertEqual(code, 0)
+                    data = json.loads(raw)
+                    if module is greenlight:
+                        self.assertEqual(data["scorecard"]["score"], 100)
+                        self.assertFalse(data["scorecard"]["strict_fail"])
+                    else:
+                        self.assertEqual(data["finding_count"], 0)
+                        self.assertEqual(data["findings"], [])
+            code, raw = invoke(greenlight, *flags[:2], "--json")
+            self.assertEqual(code, 1)
+            data = json.loads(raw)
+            self.assertEqual(data["ci"]["finding_count"], 0)
+            self.assertEqual(data["tests"]["findings"][0]["rule"], "fixed-sleep")
+            self.assertEqual(data["tests"]["counts_by_severity"]["high"], 1)
+
     def test_messy_repo_emits_scorecard_findings_and_strict_exit_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -2447,7 +2447,7 @@ def _discover_dockerfiles(root: Path) -> list[Path]:
 # Repository Audit Entrypoint
 # ---------------------------------------------------------------------------
 
-def audit_repo(root: Path) -> dict[str, Any]:
+def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
     workflows_dir = root / ".github" / "workflows"
@@ -2512,6 +2512,8 @@ def audit_repo(root: Path) -> dict[str, Any]:
         )
 
     severity_rank = {"high": 0, "medium": 1, "low": 2}
+    if ignore_rules:
+        findings = [finding for finding in findings if finding.rule not in ignore_rules]
     findings.sort(key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule))
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -2582,14 +2584,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit with code 1 if any findings are reported.",
     )
+    parser.add_argument(
+        "--ignore-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
+    )
     args = parser.parse_args(argv)
+    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     if not target.is_dir():
         print(f"error: target directory not found: {target}", file=sys.stderr)
         return 2
 
-    data = audit_repo(target)
+    data = audit_repo(target, ignore_rules=ignored)
     if args.json:
         print(json.dumps(data, indent=2))
     else:

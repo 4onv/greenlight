@@ -8,7 +8,7 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--json] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif} | --json] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
@@ -620,6 +620,46 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     return "\n".join(lines)
 
 
+def format_sarif(data: dict[str, Any]) -> str:
+    """Render existing CI and test findings as SARIF 2.1.0."""
+    levels = {"high": "error", "medium": "warning", "low": "note", "info": "note"}
+    rules: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    for section in ("ci", "tests"):
+        for finding in data[section]["findings"]:
+            rule_id = finding["rule"]
+            if rule_id not in rules:
+                rules[rule_id] = {"id": rule_id, "name": rule_id}
+            # The auditors already supply repository-relative POSIX paths.
+            uri = urllib.parse.quote(finding["file"], safe="/")
+            results.append({
+                "ruleId": rule_id,
+                "level": levels[finding["severity"]],
+                "message": {"text": f"{finding['message']}\nFix: {finding['fix']}"},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"},
+                        "region": {"startLine": max(1, finding["line"])},
+                    },
+                }],
+            })
+
+    return json.dumps({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "Greenlight", "rules": list(rules.values())}},
+            "columnKind": "unicodeCodePoints",
+            # Let the consumer supply the repository root; do not leak host paths.
+            "originalUriBaseIds": {
+                "%SRCROOT%": {"description": {"text": "Repository root"}},
+            },
+            "results": results,
+        }],
+    }, indent=2)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command."
@@ -631,9 +671,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Target repository directory, GitHub owner/repo slug, or https://github.com/owner/repo URL (default: current directory).",
     )
     parser.add_argument(
+        "--format",
+        choices=("text", "json", "sarif"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    parser.add_argument(
         "--json",
-        action="store_true",
-        help="Emit full machine-readable JSON output.",
+        dest="format",
+        action="store_const",
+        const="json",
+        help="Alias for --format json.",
     )
     parser.add_argument(
         "--strict",
@@ -717,8 +765,10 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(0.05)
             else:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-    if args.json:
+    if args.format == "json":
         print(json.dumps(data, indent=2))
+    elif args.format == "sarif":
+        print(format_sarif(data))
     else:
         print(format_report(data, top=max(1, args.top)))
 

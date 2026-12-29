@@ -130,6 +130,8 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*_test.go",
     "**/*Test.java",
     "**/*Test.kt",
+    "**/*Test.cs",
+    "**/*Tests.cs",
     "**/*_test.rs",
     "**/tests/**",
 )

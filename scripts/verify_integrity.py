@@ -239,7 +239,7 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
 
 
 def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
-    cleaned = audit_tests._strip_c_style_comments(text)
+    cleaned = audit_tests._strip_c_style_comments(text, blank_strings=lang == "cs")
     assert_re = guardrail_hook.ASSERTION_PATTERNS[lang]
     strict_re = guardrail_hook.STRICT_ASSERTION_PATTERNS[lang]
     test_re = guardrail_hook.TEST_DEF_PATTERNS[lang]
@@ -249,7 +249,8 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     assertions = 0
     strict_assertions = 0
     early_returns = 0
-    skips = 0
+    # A C# skip attribute can span several lines.
+    skips = len(audit_tests.CSHARP_SKIP_RE.findall(cleaned)) if lang == "cs" else 0
     only = 0
 
     focus_names = audit_tests.js_focus_names(cleaned, precleaned=True) if lang == "js" else frozenset()

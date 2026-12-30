@@ -26,6 +26,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import greenlight_config
+else:
+    import greenlight_config
+
 
 IGNORE_DIRS = frozenset(
     {
@@ -2584,21 +2589,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit with code 1 if any findings are reported.",
     )
-    parser.add_argument(
-        "--ignore-rule",
-        action="append",
-        default=[],
-        metavar="RULE",
-        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
-    )
+    greenlight_config.add_ignore_options(parser)
     args = parser.parse_args(argv)
-    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     if not target.is_dir():
         print(f"error: target directory not found: {target}", file=sys.stderr)
         return 2
 
+    ignored = greenlight_config.ignore_rules(target, args)
+    if ignored is None:
+        return 2
     data = audit_repo(target, ignore_rules=ignored)
     if args.json:
         print(json.dumps(data, indent=2))

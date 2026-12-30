@@ -1071,6 +1071,61 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_repository_ignore_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n", encoding="utf-8"
+            )
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+            ci_ids = sorted({item["rule"] for item in audit_ci.audit_repo(root)["findings"]})
+            (root / "pyproject.toml").write_text(
+                f'[tool.greenlight]\nignore_rules = {json.dumps(ci_ids + ["fixed-sleep"])}\n',
+                encoding="utf-8",
+            )
+
+            def run(module, *flags):
+                with redirect_stdout(io.StringIO()):
+                    return module.main([tmp, "--strict", *flags])
+
+            for module in (greenlight, audit_ci, audit_tests):
+                with self.subTest(module=module.__name__):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        status = run(module)
+                    if sys.version_info < (3, 11):
+                        self.assertEqual(status, 2)
+                        self.assertIn("3.11", errors.getvalue())
+                    else:
+                        self.assertEqual(status, 0)
+                    self.assertEqual(run(module, "--no-config"), 1)
+
+            config = root / ".greenlight.toml"
+            config.write_text('ignore_rules = ["fixed-sleep"]\n', encoding="utf-8")
+            if sys.version_info >= (3, 11):
+                self.assertEqual(run(greenlight), 1)
+                self.assertEqual(run(greenlight, "--ignore-rule", ",".join(ci_ids)), 0)
+            else:
+                self.assertEqual(run(greenlight, "--no-config"), 1)
+
+    def test_invalid_repository_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / ".greenlight.toml"
+            for value in ("[", '"fixed-sleep"', "[42]"):
+                config.write_text(f"ignore_rules = {value}\n", encoding="utf-8")
+                for module in (greenlight, audit_ci, audit_tests):
+                    with self.subTest(value=value, module=module.__name__):
+                        errors = io.StringIO()
+                        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                            self.assertEqual(module.main([tmp]), 2)
+                            self.assertEqual(module.main([tmp, "--no-config"]), 0)
+                        self.assertIn(".greenlight.toml", errors.getvalue())
+
     def test_dogfood_greenlight_repo_scores_grade_a_and_has_valid_icon(self) -> None:
         # Plugin directory icon must be a square PNG (512..2048px)
         icon_path = REPO_ROOT / "assets" / "icon.png"

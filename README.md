@@ -192,6 +192,20 @@ ones into structural invariants. Anything touching auth, RLS, ACL, schema or
 fail-closed behaviour is KEEP_STRICT, no exceptions.
 ```
 
+### Repository ignore rules
+
+On Python 3.11+, put shared audit defaults in `.greenlight.toml` at the repository root:
+
+```toml
+ignore_rules = ["fixed-sleep"]
+```
+
+Alternatively, put the same setting under `[tool.greenlight]` in `pyproject.toml`.
+The standalone file takes precedence. All three audit commands combine these
+rules with any `--ignore-rule` flags. Use `--no-config` to audit without
+repository defaults, for example when checking an untrusted pull request
+or running on Python 3.10 without the standard library TOML parser.
+
 ## What's in it
 
 ### Commands

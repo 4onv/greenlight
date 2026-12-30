@@ -40,6 +40,7 @@ import audit_ci  # noqa: E402
 import audit_tests  # noqa: E402
 import ci_history  # noqa: E402
 import detect_stack  # noqa: E402
+import greenlight_config  # noqa: E402
 
 
 # Per-rule diminishing-returns scoring weights: (first_occurrence_pts, max_rule_cap_pts, est_min_saved_per_pr)
@@ -108,6 +109,7 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "/yarn.lock",
     "/turbo.json",
     "/nx.json",
+    "/.greenlight.toml",
     "**/pyproject.toml",
     "/uv.lock",
     "/requirements*.txt",
@@ -749,15 +751,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", help="GitHub repo `owner/name` for `--with-history`.")
     parser.add_argument("--workflow", help="Filter `--with-history` to a workflow filename.")
     parser.add_argument("--limit", type=int, default=20, help="Runs limit for `--with-history` (default: 20).")
-    parser.add_argument(
-        "--ignore-rule",
-        action="append",
-        default=[],
-        metavar="RULE",
-        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
-    )
+    greenlight_config.add_ignore_options(parser)
     args = parser.parse_args(argv)
-    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     hist_path = Path(args.history_json) if args.history_json else None
@@ -772,6 +767,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
             return 2
 
+        ignored = greenlight_config.ignore_rules(target, args)
+        if ignored is None:
+            return 2
         data = run_audit(
             target,
             ignore_rules=ignored,
@@ -799,6 +797,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
 
+            ignored = greenlight_config.ignore_rules(tmp_dir, args)
+            if ignored is None:
+                return 2
             data = run_audit(
                 tmp_dir,
                 ignore_rules=ignored,

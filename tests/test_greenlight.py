@@ -2468,6 +2468,8 @@ class V220PackagingRemoteAndActionTests(unittest.TestCase):
                 self.assertIn("--filter=blob:none", first_args[0])
                 self.assertIn("--sparse", first_args[0])
                 self.assertIn("sparse-checkout", second_args[0])
+                self.assertIn("**/*Test.cs", second_args[0])
+                self.assertIn("**/*Tests.cs", second_args[0])
                 self.assertIn("--no-cone", second_args[0])
                 self.assertEqual(first_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
                 self.assertEqual(second_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
@@ -4471,6 +4473,100 @@ class V270GuardrailTamperAndLogTests(unittest.TestCase):
                     os.environ.pop("GREENLIGHT_GUARDRAIL_BLOCK", None)
                 else:
                     os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = prev_block
+
+
+class CSharpTestFiles(unittest.TestCase):
+    FIXTURES = {
+        "CartTests.cs": (
+            '[Fact(DisplayName = nameof(Total), Skip = "flaky")]\n'
+            'public void Total() { Assert.Equal(3, total); }\n'
+            '[Theory(DisplayName = "stock",\n'
+            '    Skip = "offline")]\n'
+            'public void Stock() { Thread.Sleep(500); stock.Should().Be(2); }\n'
+        ),
+        "PriceTest.cs": (
+            '[Test, Ignore("offline")]\n'
+            'public void Price() { Assert.That(price, Is.EqualTo(3)); }\n'
+            '[Test]\n'
+            'public void Retry() { Assert.Ignore("later"); }\n'
+        ),
+        "LookupTests.cs": (
+            '[Ignore, TestMethod]\n'
+            'public async Task Lookup() { await Task.Delay(500); Assert.AreEqual(4, count); }\n'
+        ),
+    }
+
+    def test_audit_csharp_stacks_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, code in self.FIXTURES.items():
+                (root / name).write_text(code, encoding="utf-8")
+            (root / "Cart.cs").write_text("Thread.Sleep(50);", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 3)
+        self.assertEqual(report["scanned_by_stack"]["csharp"], 3)
+        self.assertCountEqual(
+            [(f["file"], f["line"], f["rule"]) for f in report["findings"]],
+            [
+                ("CartTests.cs", 1, "skipped-test"), ("CartTests.cs", 3, "skipped-test"),
+                ("CartTests.cs", 5, "fixed-sleep"), ("PriceTest.cs", 1, "skipped-test"),
+                ("PriceTest.cs", 4, "skipped-test"), ("LookupTests.cs", 1, "skipped-test"),
+                ("LookupTests.cs", 2, "fixed-sleep"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_and_skips(self) -> None:
+        expected = {
+            "CartTests.cs": (2, 2, 2, 2),
+            "PriceTest.cs": (2, 1, 1, 2),
+            "LookupTests.cs": (1, 1, 1, 1),
+        }
+        for name, code in self.FIXTURES.items():
+            with self.subTest(name=name):
+                self.assertEqual(guardrail_hook.classify_file(name), "test")
+                kind, metrics = verify_integrity.measure_text(name, code)
+                self.assertEqual(kind, "test")
+                counts = tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips"))
+                self.assertEqual(counts, expected[name])
+        self.assertIsNone(verify_integrity.measure_text("Cart.cs", "Assert.Equal(3, total);"))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartTests.cs", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            '[Fact(Skip = "later")]', '[Theory(\n Skip = "later")]', '[Ignore]',
+            'Assert.Skip("offline");', 'Assert.Ignore("later");', 'Thread.Sleep(1);', 'await Task.Delay(1);',
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "[TestMethod]"))
+        self.assertIn("deleted assertions", edit("Assert.Skip();", "Assert.Equal(3, count);"))
+        self.assertIn("weakened assertions", edit("Assert.True(ok);", "count.Should().Be(3);"))
+
+    def test_ignore_comments_strings_and_unrelated_assignments(self) -> None:
+        code = (
+            '// [Ignore] Thread.Sleep(1);\n'
+            '/*\n[Fact(Skip = "flaky")] Assert.Ignore();\nAssert.Equal(1, 2); Task.Delay(5);\n*/\n'
+            'var example = "[Test] [Ignore] Assert.Skip() Assert.That(a) Thread.Sleep(1)";\n'
+            'options.Skip = 1;\n'
+            'Collect(1, Ignore(item));\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartTests.cs"
+            path.write_text(code, encoding="utf-8")
+            self.assertEqual(audit_tests.audit_tests(path)["findings"], [])
+        self.assertEqual(guardrail_hook.classify_file("CartTests.cs"), "test")
+        self.assertIsNone(guardrail_hook.check_payload({
+            "tool_name": "Write",
+            "tool_input": {"file_path": "CartTests.cs", "content": code},
+        }))
+        _, metrics = verify_integrity.measure_text("CartTests.cs", code)
+        for key in ("tests", "assertions", "strict_assertions", "skips"):
+            self.assertEqual(metrics[key], 0)
 
 
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):

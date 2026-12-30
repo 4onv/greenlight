@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, and Rust using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, and Rust using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -114,6 +114,15 @@ JAVA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
 JAVA_DIRTIES_RE = re.compile(r"@DirtiesContext\b")
 JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
 
+# Skip is a named argument inside a test attribute. Ignore may share a
+# bracket pair with Test. An ordinary assignment or method call doesn't count.
+CSHARP_SKIP_RE = re.compile(
+    r"\[\s*(?:\w+\.)*(?:Fact|Theory)(?:Attribute)?(?=\s*\([^\[\]]*\bSkip\s*=(?!=))"
+    r"|\[(?:[^\[\]]*,)?\s*(?:\w+\.)*Ignore(?:Attribute)?(?=\s*[\](,])"
+    r"|\bAssert\.(?:Skip|Ignore)\s*\("
+)
+CSHARP_SLEEP_RE = re.compile(r"\b(?:Thread\.Sleep|Task\.Delay)\s*\(")
+
 RUST_IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 
 # Fallback regexes for Python files with syntax errors
@@ -140,7 +149,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'rust') if path is a test file."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'rust') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -150,6 +159,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "go"
     if JAVA_TEST_RE.match(name):
         return "java"
+    if name.endswith(("Test.cs", "Tests.cs")):
+        return "csharp"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -793,6 +804,27 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _audit_csharp_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True)
+    findings: list[Finding] = []
+    for pattern, rule, severity, message, fix in (
+        (
+            CSHARP_SLEEP_RE, "fixed-sleep", "high", "Fixed wait in a C# test.",
+            "Await the operation or use a controllable clock instead of Thread.Sleep or Task.Delay.",
+        ),
+        (
+            CSHARP_SKIP_RE, "skipped-test", "info", "Skipped or ignored C# test.",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+    ):
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
 def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text)
     findings: list[Finding] = []
@@ -926,7 +958,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "rust": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "rust": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -953,6 +985,8 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_go_file(rel, text))
         elif stack == "java":
             findings.extend(_audit_java_file(rel, text))
+        elif stack == "csharp":
+            findings.extend(_audit_csharp_file(rel, text))
         elif stack == "rust":
             findings.extend(_audit_rust_file(rel, text))
 

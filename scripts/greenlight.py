@@ -8,7 +8,7 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif} | --json] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown} | --json] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
@@ -623,6 +624,44 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
     return "\n".join(lines)
 
 
+def format_markdown(data: dict[str, Any], *, top: int = 10) -> str:
+    """Render a scorecard and per-section findings for GitHub Markdown."""
+
+    def cell(value: str) -> str:
+        # Keep paths and fixes on one row, including expressions containing ||.
+        text = html.escape(" ".join(value.splitlines()), quote=False)
+        return re.sub(r"([\\|$`*~\[\]])", r"\\\1", text)
+
+    sc = data["scorecard"]
+    lines = [
+        f"## Greenlight audit — Grade {sc['grade']}",
+        "",
+        f"Overall {sc['score']}/100 · CI {sc['ci_score']}/100 · Tests {sc['test_score']}/100",
+        "",
+        f"CI findings: {sc['ci_findings']} · Test findings: {sc['test_findings']}",
+    ]
+    if not sc["ci_findings"] and not sc["test_findings"]:
+        lines.extend(["", "No CI or test findings."])
+
+    for section, label in (("ci", "CI"), ("tests", "Test")):
+        findings = data[section]["findings"]
+        if not findings:
+            continue
+        lines.extend([
+            "", f"### {label} findings", "",
+            "| Severity | Rule | Location | Fix |",
+            "| --- | --- | --- | --- |",
+        ])
+        for finding in findings[:top]:
+            location = f"{finding['file']}:{finding['line']}"
+            cells = (finding["severity"].upper(), finding["rule"], location, finding["fix"])
+            lines.append("| " + " | ".join(map(cell, cells)) + " |")
+        if len(findings) > top:
+            lines.extend(["", f"Showing {top} of {len(findings)} findings."])
+
+    return "\n".join(lines)
+
+
 def format_sarif(data: dict[str, Any]) -> str:
     """Render existing CI and test findings as SARIF 2.1.0."""
     levels = {"high": "error", "medium": "warning", "low": "note", "info": "note"}
@@ -675,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "sarif"),
+        choices=("text", "json", "sarif", "markdown"),
         default="text",
         help="Output format (default: text).",
     )
@@ -695,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         "--top",
         type=int,
         default=10,
-        help="Max findings shown per section in text mode (default: 10).",
+        help="Max findings shown per section in text or Markdown (default: 10).",
     )
     parser.add_argument(
         "--with-history",
@@ -782,6 +821,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, indent=2))
     elif args.format == "sarif":
         print(format_sarif(data))
+    elif args.format == "markdown":
+        print(format_markdown(data, top=max(1, args.top)))
     else:
         print(format_report(data, top=max(1, args.top)))
 

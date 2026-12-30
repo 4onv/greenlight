@@ -73,7 +73,9 @@ REGISTRY_IDENT_RE = re.compile(
 )
 
 # Regex rules for non-Python files (run on comment-stripped text)
-JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(")
+# Only a numeric first argument is a delay. Cypress also accepts aliases and arrays.
+JS_CYPRESS_WAIT_RE = re.compile(r"\bcy\.wait\s*\(\s*[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?\s*[,)]")
+JS_FIXED_SLEEP_RE = re.compile(r"\b(?:waitForTimeout|wait_for_timeout)\s*\(|" + JS_CYPRESS_WAIT_RE.pattern)
 JS_BROWSER_LAUNCH_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 JS_VITEST_MOCK_RE = re.compile(
     r"\b(?:vi\.(?:mock|doMock|resetModules|stubEnv|stubGlobal)|jest\.mock)\s*\("
@@ -88,7 +90,9 @@ VITEST_BROWSER_ENABLED_RE = re.compile(
     r"\bbrowser\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\benabled\s*:\s*true\b",
     re.S,
 )
-JS_SKIP_RE = re.compile(r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo))\s*\(")
+JS_SKIP_RE = re.compile(
+    r"\b(?:(?:test|it|describe|t)\.(?:skip|todo)|test\.(?:fixme|fail)|xit|xtest|xdescribe)\s*\("
+)
 JS_ONLY_RE = re.compile(r"\b(?:test|it|describe)\.only\s*\(")
 # Shared with verify_integrity.py and guardrail_hook.py: the focus/skip markers that are
 # not a `.only(` / `.skip(` call. An options object only counts in a test/it/describe/suite
@@ -101,7 +105,7 @@ JS_FOCUS_FN_RE = re.compile(r"(?<![.$\w])(fit|fdescribe)\s*\(")
 JS_NODE_TEST_IMPORT_RE = re.compile(r"""\bfrom\s*['"]node:test['"]|\brequire\s*\(\s*['"]node:test['"]\s*\)""")
 # A word every JS focus/skip marker contains (here and in verify_integrity.py): lines
 # without one are not blanked.
-JS_MARKER_HINT_RE = re.compile(r"\b(?:only|skip|todo|fixme|fail|fit|fdescribe|xit|xtest|xdescribe)\b")
+JS_MARKER_HINT_RE = re.compile(r"\b(?:wait|waitForTimeout|wait_for_timeout|only|skip|todo|fixme|fail|fit|fdescribe|xit|xtest|xdescribe)\b")
 # The characters str.splitlines() breaks on: kept when string contents are blanked, so
 # line numbers stay the same.
 _LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
@@ -726,19 +730,23 @@ def _audit_js_ts_file(
     uses_mocks = bool(JS_VITEST_MOCK_RE.search(cleaned))
     findings: list[Finding] = []
     focus_names = js_focus_names(cleaned, precleaned=True)
+    # A template literal can contain a whole example test. Keep the line-based
+    # fallback for a stray backtick in a regex, which could hide later calls.
+    template_code = _strip_c_style_comments(text, blank_strings=True) if cleaned.count("`") >= 2 else ""
+    marker_lines = template_code.splitlines() if template_code.count("`") % 2 == 0 else []
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():
             continue
-        code = js_marker_code(line)
-        if JS_FIXED_SLEEP_RE.search(line):
+        code = marker_lines[idx - 1] if marker_lines else js_marker_code(line)
+        if JS_FIXED_SLEEP_RE.search(code):
             findings.append(
                 Finding(
                     rule="fixed-sleep",
                     severity="high",
                     file=rel_path,
                     line=idx,
-                    message="Fixed wait (`waitForTimeout` / `wait_for_timeout`) detected.",
+                    message="Fixed wait (`waitForTimeout` / `wait_for_timeout` / numeric `cy.wait`) detected.",
                     fix="Use Playwright web-first assertions (`await expect(locator).toBeVisible()`) or wait for a network/DOM event.",
                 )
             )
@@ -778,7 +786,7 @@ def _audit_js_ts_file(
                     severity="info",
                     file=rel_path,
                     line=idx,
-                    message="Skipped/todo JS/TS test (`test.skip` / `test.todo` / `it.skip` / `it.todo` / `describe.skip` / `describe.todo` / `t.skip` / `t.todo` / `{ skip|todo: true }`).",
+                    message="Skipped, todo or expected-failure JS/TS test (`.skip`, `.todo`, `test.fixme`, `test.fail`, `xit`, `xtest`, `xdescribe` or `{ skip|todo: true }`).",
                     fix="Audit whether this skip/todo hides a slow or flaky test instead of fixing the root cause.",
                 )
             )

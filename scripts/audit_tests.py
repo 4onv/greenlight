@@ -60,7 +60,7 @@ JS_TS_TEST_RE = re.compile(
 )
 PY_TEST_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py|conftest\.py)$")
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
-JAVA_TEST_RE = re.compile(r"^.+Test\.java$")
+JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 
 REGISTRY_IDENT_RE = re.compile(
     r"(?:registr(?:y|ies)|tools?|actions?|apps?|tables?|columns?|components?|routes?|endpoints?)",
@@ -112,7 +112,7 @@ GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 
 JAVA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
 JAVA_DIRTIES_RE = re.compile(r"@DirtiesContext\b")
-JAVA_DISABLED_RE = re.compile(r"@Disabled\b")
+JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
 
 RUST_IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 
@@ -807,7 +807,7 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
                     severity="high",
                     file=rel_path,
                     line=idx,
-                    message="Fixed `Thread.sleep(...)` call in Java test.",
+                    message="Fixed `Thread.sleep(...)` call in JVM test.",
                     fix="Use Awaitility (`await().until(...)`), latches, or an injected `Clock` instead of `Thread.sleep`.",
                 )
             )
@@ -822,15 +822,15 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
                     fix="Remove `@DirtiesContext`; use `@Transactional` rollback or targeted `@AfterEach` cleanup.",
                 )
             )
-        if JAVA_DISABLED_RE.search(line):
+        if skipped := JAVA_SKIP_RE.search(line):
             findings.append(
                 Finding(
                     rule="skipped-test",
                     severity="info",
                     file=rel_path,
                     line=idx,
-                    message="Disabled JUnit test (`@Disabled`).",
-                    fix="Audit whether `@Disabled` hides a slow or flaky test rather than fixing it.",
+                    message=f"Disabled JUnit test (`{skipped.group()}`).",
+                    fix=f"Audit whether `{skipped.group()}` hides a slow or flaky test rather than fixing it.",
                 )
             )
 

@@ -707,6 +707,29 @@ jobs:
 
 
 class AuditTestsSuiteTests(unittest.TestCase):
+    def test_jvm_audit_handles_kotlin_and_junit4_ignore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "LegacyTest.java").write_text(
+                "// @Ignore\n@Ignore\nclass LegacyTest {}\n", encoding="utf-8"
+            )
+            (root / "ServiceTest.kt").write_text(
+                "/* @Ignore */\n@Disabled\n@DirtiesContext\n"
+                "class ServiceTest { fun slow() { Thread.sleep(100) } }\n",
+                encoding="utf-8",
+            )
+            findings = audit_tests.audit_tests(root)["findings"]
+
+        self.assertCountEqual(
+            [(f["file"], f["line"], f["rule"]) for f in findings],
+            [
+                ("LegacyTest.java", 2, "skipped-test"),
+                ("ServiceTest.kt", 2, "skipped-test"),
+                ("ServiceTest.kt", 3, "spring-dirties-context"),
+                ("ServiceTest.kt", 4, "fixed-sleep"),
+            ],
+        )
+
     def test_detects_all_antipatterns_and_vitest_partition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

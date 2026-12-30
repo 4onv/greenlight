@@ -1121,6 +1121,103 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             rc = greenlight.main(["/nonexistent_greenlight_cli_xyz"])
         self.assertEqual(rc, 2)
 
+    def test_sarif_formats_all_findings_with_unique_rules_and_encoded_paths(self) -> None:
+        def finding(rule, severity, file, line):
+            return {
+                "rule": rule, "severity": severity, "file": file, "line": line,
+                "message": "Observed issue", "fix": "Suggested fix",
+            }
+
+        data = {
+            "ci": {"findings": [
+                finding("shared", "high", ".github/workflows/ci.yml", 3),
+                finding("medium-rule", "medium", "tests/a b#%é.py", 17),
+            ]},
+            "tests": {"findings": [
+                finding("shared", "low", "tests/test_a.py", 1),
+                finding("info-rule", "info", "tests/test_b.py", 9),
+            ]},
+        }
+        before = json.dumps(data)
+        report = json.loads(greenlight.format_sarif(data))
+        self.assertEqual(json.dumps(data), before)
+        self.assertEqual(report["version"], "2.1.0")
+        self.assertTrue(report["$schema"].endswith("sarif-2.1.0.json"))
+        run, = report["runs"]
+        self.assertEqual(run["tool"]["driver"]["name"], "Greenlight")
+        self.assertEqual(run["columnKind"], "unicodeCodePoints")
+        self.assertEqual(run["originalUriBaseIds"], {
+            "%SRCROOT%": {"description": {"text": "Repository root"}},
+        })
+        self.assertEqual(
+            [r["id"] for r in run["tool"]["driver"]["rules"]],
+            ["shared", "medium-rule", "info-rule"],
+        )
+        results = run["results"]
+        self.assertEqual([r["ruleId"] for r in results],
+                         ["shared", "medium-rule", "shared", "info-rule"])
+        self.assertEqual([r["level"] for r in results],
+                         ["error", "warning", "note", "note"])
+        self.assertEqual(results[0]["message"]["text"],
+                         "Observed issue\nFix: Suggested fix")
+        locations = [r["locations"][0]["physicalLocation"] for r in results]
+        self.assertEqual([l["region"]["startLine"] for l in locations], [3, 17, 1, 9])
+        self.assertEqual([l["artifactLocation"]["uriBaseId"] for l in locations],
+                         ["%SRCROOT%"] * 4)
+        self.assertEqual([l["artifactLocation"]["uri"] for l in locations], [
+            ".github/workflows/ci.yml", "tests/a%20b%23%25%C3%A9.py",
+            "tests/test_a.py", "tests/test_b.py",
+        ])
+        empty = json.loads(greenlight.format_sarif({
+            "ci": {"findings": []}, "tests": {"findings": []},
+        }))["runs"][0]
+        self.assertEqual(empty["results"], [])
+        self.assertEqual(empty["tool"]["driver"]["rules"], [])
+
+    def test_sarif_cli_preserves_strict_status_and_json_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*args):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = greenlight.main([str(root), *args])
+                return rc, buf.getvalue()
+
+            rc, output = run("--format", "sarif", "--strict")
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(output)["runs"][0]["results"], [])
+
+            (root / "test_app.py").write_text(
+                "import time\ndef test_slow():\n    time.sleep(0.5)\n",
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request]\njobs:\n  test:\n"
+                "    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@v7\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            legacy_rc, legacy = run("--json", "--strict")
+            explicit_rc, explicit = run("--format", "json", "--strict")
+            self.assertEqual((legacy_rc, explicit_rc), (1, 1))
+            legacy_data, explicit_data = json.loads(legacy), json.loads(explicit)
+            for document in (legacy_data, explicit_data):
+                for section in (document, document["ci"], document["tests"], document["stack"]):
+                    section.pop("elapsed_ms", None)
+            self.assertEqual(legacy_data, explicit_data)
+            sarif_rc, sarif = run("--format", "sarif", "--strict", "--top", "1")
+            self.assertEqual(sarif_rc, 1)
+            actual = json.loads(sarif)["runs"][0]["results"]
+            findings = legacy_data["ci"]["findings"] + legacy_data["tests"]["findings"]
+            self.assertGreater(len(legacy_data["ci"]["findings"]), 0)
+            self.assertGreater(len(legacy_data["tests"]["findings"]), 0)
+            self.assertEqual([r["ruleId"] for r in actual], [f["rule"] for f in findings])
+            self.assertEqual(run("--format", "sarif")[0], 0)
+            self.assertEqual(run("--format", "text", "--strict")[0], 1)
+
 
 class V200AuditCiAndFalsePositiveTests(unittest.TestCase):
     def test_false_positive_fixes_django_uv_reusable_and_os_matrix(self) -> None:

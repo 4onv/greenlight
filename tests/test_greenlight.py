@@ -1492,6 +1492,117 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertEqual(run("--format", "sarif")[0], 0)
             self.assertEqual(run("--format", "text", "--strict")[0], 1)
 
+    def test_format_github_annotations_mapping_and_escaping(self) -> None:
+        empty = greenlight.format_github_annotations({
+            "ci": {"findings": []}, "tests": {"findings": []},
+        })
+        self.assertEqual(empty, "")
+
+        rendered = greenlight.format_github_annotations({
+            "ci": {
+                "findings": [
+                    {
+                        "severity": "high",
+                        "rule": "ci:rule,100%",
+                        "file": ".github/workflows/ci,test:100%.yml",
+                        "line": 0,
+                        "message": "Bad 100% config\r\nsecond line",
+                        "fix": "Use pinned%SHA\nnext",
+                    },
+                    {
+                        "severity": "medium",
+                        "rule": "ci-timeout",
+                        "file": ".github/workflows/ci.yml",
+                        "line": 12,
+                        "message": "Missing timeout",
+                        "fix": "Add timeout-minutes",
+                    },
+                ],
+            },
+            "tests": {
+                "findings": [
+                    {
+                        "severity": "low",
+                        "rule": "test-sleep",
+                        "file": "tests/test_app.py",
+                        "line": 7,
+                        "message": "Avoid sleep",
+                        "fix": "Mock clock",
+                    },
+                    {
+                        "severity": "info",
+                        "rule": "test-note",
+                        "file": "tests/test_b.py",
+                        "line": 3,
+                        "message": "Informational note",
+                        "fix": "",
+                    },
+                ],
+            },
+        })
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(
+            lines[0],
+            "::error file=.github/workflows/ci%2Ctest%3A100%25.yml,line=1,title=ci%3Arule%2C100%25::"
+            "Bad 100%25 config%0D%0Asecond line Fix: Use pinned%25SHA%0Anext",
+        )
+        self.assertEqual(
+            lines[1],
+            "::warning file=.github/workflows/ci.yml,line=12,title=ci-timeout::Missing timeout Fix: Add timeout-minutes",
+        )
+        self.assertEqual(
+            lines[2],
+            "::notice file=tests/test_app.py,line=7,title=test-sleep::Avoid sleep Fix: Mock clock",
+        )
+        self.assertEqual(
+            lines[3],
+            "::notice file=tests/test_b.py,line=3,title=test-note::Informational note",
+        )
+
+    def test_github_format_cli_clean_strict_and_ignore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*args):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = greenlight.main([str(root), *args])
+                return rc, buf.getvalue()
+
+            rc, output = run("--format", "github", "--strict")
+            self.assertEqual(rc, 0)
+            self.assertEqual(output, "")
+
+            (root / "test_app.py").write_text(
+                "import time\ndef test_slow():\n    time.sleep(0.5)\n",
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request]\njobs:\n  test:\n"
+                "    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@v7\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+
+            json_rc, json_out = run("--format", "json", "--strict")
+            gh_rc, gh_out = run("--format", "github", "--strict")
+            self.assertEqual((json_rc, gh_rc), (1, 1))
+            findings = (
+                json.loads(json_out)["ci"]["findings"]
+                + json.loads(json_out)["tests"]["findings"]
+            )
+            gh_lines = gh_out.strip().splitlines()
+            self.assertEqual(len(gh_lines), len(findings))
+            self.assertTrue(all(line.startswith(("::error ", "::warning ", "::notice ")) for line in gh_lines))
+
+            ignored_rule = findings[0]["rule"]
+            _, filtered_out = run("--format", "github", "--ignore-rule", ignored_rule)
+            self.assertNotIn(f"title={ignored_rule}::", filtered_out)
+            self.assertEqual(run("--format", "github")[0], 0)
+
 
 class V200AuditCiAndFalsePositiveTests(unittest.TestCase):
     def test_false_positive_fixes_django_uv_reusable_and_os_matrix(self) -> None:

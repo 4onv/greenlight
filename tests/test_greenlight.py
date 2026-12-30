@@ -4539,6 +4539,60 @@ class V270GuardrailTamperAndLogTests(unittest.TestCase):
                     os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = prev_block
 
 
+class GoogleTestFiles(unittest.TestCase):
+    CODE = (
+        "TEST(DISABLED_Cart, Total) { EXPECT_EQ(1'000, total); sleep(1); }\n"
+        "TEST_F(Cart,\n  DISABLED_Stock) { ASSERT_TRUE(ok); usleep(20); }\n"
+        "TEST_P(Cart, Load) { GTEST_SKIP(); ASSERT_GE(count, 0); }\n"
+        "TYPED_TEST(Cart, Price) { std::this_thread::sleep_for(2s); EXPECT_FALSE(empty); }\n"
+    )
+    EXAMPLES = (
+        'auto raw = R"sql(\nTEST(Cart, DISABLED_Load) { sleep(1); }\n)sql";\n'
+        '// TEST(DISABLED_Cart, Total) { sleep(1); }\n'
+        '/*\nGTEST_SKIP(); usleep(2); EXPECT_EQ(1, total);\n*/\n'
+        'auto example = "TEST_F(Cart, DISABLED_Load) { ASSERT_TRUE(ok); std::this_thread::sleep_for(1s); }";\n'
+    )
+
+    def test_file_names_and_metrics(self) -> None:
+        for suffix in ("_test.cc", "_test.cpp", "_unittest.cc", "_unittest.cpp", "Test.cpp"):
+            name = "Cart" + suffix
+            with self.subTest(name=name):
+                self.assertIn("**/*" + suffix, greenlight._SPARSE_CHECKOUT_PATTERNS)
+                self.assertEqual(audit_tests.classify_test_file(Path(name)), "cpp")
+                kind, metrics = verify_integrity.measure_text(name, self.CODE + self.EXAMPLES)
+                self.assertEqual(kind, "test")
+                counts = tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips"))
+                self.assertEqual(counts, (4, 4, 2, 3))
+        self.assertIsNone(verify_integrity.measure_text("Cart.cpp", self.CODE))
+
+    def test_audit_flags_only_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.cc").write_text(self.CODE + self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["scanned_by_stack"]["cpp"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(1, "skipped-test"), (2, "skipped-test"), (4, "skipped-test"),
+             (1, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")],
+        )
+
+    def test_hook(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_test.cpp", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in ("TEST_P(DISABLED_Cart, A)", "TYPED_TEST(Cart, DISABLED_B)", "GTEST_SKIP();",
+                     "sleep(1);", "usleep(5);", "std::this_thread::sleep_for(1s);"):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertFalse(edit(self.EXAMPLES))
+        self.assertIn("deleted tests", edit("", "TEST_F(Cart, A) {}"))
+        self.assertIn("weakened assertions", edit("EXPECT_TRUE(ok);", "ASSERT_EQ(1, total);"))
+
+
 class CSharpTestFiles(unittest.TestCase):
     FIXTURES = {
         "CartTests.cs": (

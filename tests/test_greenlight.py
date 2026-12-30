@@ -1305,6 +1305,39 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertIn("Test Findings", report)
             self.assertIn("Next - Baseline & Affected-Only Commands:", report)
 
+    def test_min_score_uses_filtered_score_across_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+
+            def invoke(*flags):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = greenlight.main([tmp, *flags])
+                return code, buf.getvalue()
+
+            code, report = invoke("--json")
+            self.assertEqual(code, 0)
+            score = json.loads(report)["scorecard"]["score"]
+            self.assertLess(score, 100)
+            for fmt in ("text", "json", "sarif", "markdown", "github"):
+                with self.subTest(format=fmt):
+                    code, report = invoke("--min-score", "100", "--format", fmt)
+                    self.assertEqual(code, 1)
+                    self.assertIn("fixed-sleep", report)
+            self.assertEqual(invoke("--min-score", str(score))[0], 0)
+            self.assertEqual(invoke("--min-score", "0")[0], 0)
+            self.assertEqual(invoke("--min-score", "0", "--strict")[0], 1)
+            self.assertEqual(invoke("--min-score", "100", "--ignore-rule", "fixed-sleep")[0], 0)
+
+    def test_min_score_rejects_out_of_range_values(self) -> None:
+        for value in ("-1", "101"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(greenlight.main(["--min-score", value]), 2)
+                self.assertIn("--min-score", err.getvalue())
+                self.assertIn("0..100", err.getvalue())
+
     def test_fail_on_thresholds_keep_advisory_findings_visible(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

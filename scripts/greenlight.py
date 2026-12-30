@@ -764,6 +764,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any CI finding or high-severity test finding is reported.",
     )
     parser.add_argument(
+        "--min-score",
+        type=int,
+        metavar="N",
+        help="Exit with code 1 if the score after rule filtering is below N (0..100).",
+    )
+    parser.add_argument(
         "--fail-on",
         choices=("high", "medium", "low"),
         help="Exit with code 1 for CI or test findings at or above this severity. "
@@ -790,6 +796,9 @@ def main(argv: list[str] | None = None) -> int:
     greenlight_config.add_ignore_options(parser)
     parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
     args = parser.parse_args(argv)
+    if args.min_score is not None and not 0 <= args.min_score <= 100:
+        print("error: --min-score must be in the range 0..100", file=sys.stderr)
+        return 2
 
     target = Path(args.path)
     hist_path = Path(args.history_json) if args.history_json else None
@@ -880,6 +889,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: cannot write report to {args.output}: {exc}", file=sys.stderr)
             return 2
 
+    if args.min_score is not None and data["scorecard"]["score"] < args.min_score:
+        return 1
     if args.fail_on is not None:
         severity_rank = {"low": 1, "medium": 2, "high": 3}
         threshold = severity_rank[args.fail_on]

@@ -921,7 +921,7 @@ def detect_vitest_browser_mode(root: Path) -> bool:
     return False
 
 
-def audit_tests(target: Path) -> dict[str, Any]:
+def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
@@ -957,6 +957,8 @@ def audit_tests(target: Path) -> dict[str, Any]:
             findings.extend(_audit_rust_file(rel, text))
 
     severity_rank = {"high": 0, "medium": 1, "info": 2}
+    if ignore_rules:
+        findings = [finding for finding in findings if finding.rule not in ignore_rules]
     findings.sort(
         key=lambda f: (severity_rank.get(f.severity, 9), f.file, f.line, f.rule)
     )
@@ -1074,14 +1076,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit with code 1 if any high-severity findings are reported.",
     )
+    parser.add_argument(
+        "--ignore-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
+    )
     args = parser.parse_args(argv)
+    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     if not target.exists():
         print(f"error: target path not found: {target}", file=sys.stderr)
         return 2
 
-    data = audit_tests(target)
+    data = audit_tests(target, ignore_rules=ignored)
     if args.json:
         print(json.dumps(data, indent=2))
     else:

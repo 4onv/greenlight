@@ -432,6 +432,7 @@ def compute_scorecard(
 def run_audit(
     target: Path,
     *,
+    ignore_rules: set[str] | None = None,
     with_history: bool = False,
     history_json: Path | None = None,
     repo: str | None = None,
@@ -443,8 +444,8 @@ def run_audit(
     root = target.resolve()
 
     stack_data = detect_stack.detect_repo(root)
-    ci_data = audit_ci.audit_repo(root)
-    test_data = audit_tests.audit_tests(root)
+    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules)
+    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules)
 
     history_data: dict[str, Any] | None = None
     history_error: str | None = None
@@ -706,7 +707,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", help="GitHub repo `owner/name` for `--with-history`.")
     parser.add_argument("--workflow", help="Filter `--with-history` to a workflow filename.")
     parser.add_argument("--limit", type=int, default=20, help="Runs limit for `--with-history` (default: 20).")
+    parser.add_argument(
+        "--ignore-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
+    )
     args = parser.parse_args(argv)
+    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     hist_path = Path(args.history_json) if args.history_json else None
@@ -723,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
 
         data = run_audit(
             target,
+            ignore_rules=ignored,
             with_history=args.with_history,
             history_json=hist_path,
             repo=args.repo,
@@ -749,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
 
             data = run_audit(
                 tmp_dir,
+                ignore_rules=ignored,
                 with_history=args.with_history,
                 history_json=hist_path,
                 repo=args.repo or repo_slug,

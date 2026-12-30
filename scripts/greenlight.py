@@ -731,6 +731,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any CI finding or high-severity test finding is reported.",
     )
     parser.add_argument(
+        "--fail-on",
+        choices=("high", "medium", "low"),
+        help="Exit with code 1 for CI or test findings at or above this severity. "
+             "Overrides --strict when supplied; info findings remain advisory.",
+    )
+    parser.add_argument(
         "--top",
         type=int,
         default=10,
@@ -826,7 +832,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(format_report(data, top=max(1, args.top)))
 
-    if args.strict and data["scorecard"]["strict_fail"]:
+    if args.fail_on is not None:
+        severity_rank = {"low": 1, "medium": 2, "high": 3}
+        threshold = severity_rank[args.fail_on]
+        if any(
+            severity_rank.get(finding.get("severity"), 0) >= threshold
+            for section in ("ci", "tests")
+            for finding in data[section].get("findings", [])
+        ):
+            return 1
+    elif args.strict and data["scorecard"]["strict_fail"]:
         return 1
     return 0
 

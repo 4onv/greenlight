@@ -1141,6 +1141,12 @@ def _analyze_file_edits(
         )
 
         for old_s, new_s in pairs:
+            if js is not None and "cy.wait" in new_s:
+                # Keep block comments and strings out of numeric Cypress waits.
+                old_code = js._strip_c_style_comments(old_s, blank_strings=True)
+                new_code = js._strip_c_style_comments(new_s, blank_strings=True)
+                if any(js.JS_CYPRESS_WAIT_RE.search(line) for line in _added_lines(old_code, new_code)):
+                    add_hit("cy.wait(")
             if c_family is not None:
                 old_s = c_family._strip_c_style_comments(old_s, blank_strings=True, cpp=lang == "cpp")
                 new_s = c_family._strip_c_style_comments(new_s, blank_strings=True, cpp=lang == "cpp")

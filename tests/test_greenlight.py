@@ -5077,6 +5077,36 @@ class JsFocusSkipFalsePositiveTests(unittest.TestCase):
         out = buf.getvalue().strip()
         return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
 
+    def test_cypress_wait_only_flags_numeric_delays(self) -> None:
+        path = "web/cart.spec.ts"
+        waits = ("cy.wait(500);", "cy.wait( 2_000, { log: false });")
+        clean = (
+            "cy.wait('@req');",
+            "cy.wait(['@cart', '@user']);",
+            "cy.wait(500 + offset);",
+            "const example = 'cy.wait(100)';",
+            "// cy.wait(200);",
+            "/* example\ncy.wait(300);\n*/",
+        )
+        findings, _ = audit_tests._audit_js_ts_file(path, "\n".join(waits + clean))
+        self.assertEqual([(f.rule, f.line) for f in findings], [("fixed-sleep", 1), ("fixed-sleep", 2)])
+        for line in waits:
+            with self.subTest(line=line):
+                self.assertIn("cy.wait(", self._hook_context(path, line))
+        self.assertEqual(self._hook_context(path, "\n".join(clean)), "")
+
+    def test_playwright_and_jest_skip_calls_ignore_comments_and_strings(self) -> None:
+        calls = ("test.fixme", "test.fail", "xit", "xtest", "xdescribe")
+        lines = [f"{call}('checkout', () => {{}});" for call in calls]
+        text = "\n".join(lines + ["// test.fail(); xit();", "const s = 'test.fixme() xtest() xdescribe()';"])
+        found = self._audit_lines({"cart.test.js": text})
+        self.assertEqual(found["skipped-test"], {("cart.test.js", n) for n in range(1, 6)})
+
+    def test_audit_ignores_waits_and_skips_inside_a_multiline_example(self) -> None:
+        text = "const example = `\ncy.wait(100);\nxit('example');\n`;\ncy.wait(500);\ntest.fail();"
+        findings, _ = audit_tests._audit_js_ts_file("cart.test.js", text)
+        self.assertEqual([(f.rule, f.line) for f in findings], [("fixed-sleep", 5), ("skipped-test", 6)])
+
     def test_audit_ignores_strings_local_helpers_and_data_objects(self) -> None:
         found = self._audit_lines({
             "test/false-positives.test.js": self.FALSE_POSITIVES,

@@ -1190,6 +1190,70 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             rc = greenlight.main(["/nonexistent_greenlight_cli_xyz"])
         self.assertEqual(rc, 2)
 
+    def test_markdown_keeps_each_finding_in_one_table_row(self) -> None:
+        data = {
+            "scorecard": {"grade": "B", "score": 84, "ci_score": 91, "test_score": 93,
+                          "ci_findings": 1, "test_findings": 0},
+            "ci": {"findings": [{
+                "severity": "medium", "rule": "one|two", "file": "build|verify.yml",
+                "line": 7, "fix": "Use a || b\r\nthen check <output>",
+            }]},
+            "tests": {"findings": []},
+        }
+        report = greenlight.format_markdown(data)
+        self.assertIn("Grade B", report)
+        self.assertIn("Overall 84/100", report)
+        self.assertIn("CI 91/100", report)
+        self.assertIn("Tests 93/100", report)
+        self.assertIn(
+            r"| MEDIUM | one\|two | build\|verify.yml:7 | Use a \|\| b then check &lt;output&gt; |",
+            report.splitlines(),
+        )
+
+    def test_markdown_cli_limits_each_section_without_changing_strict_or_ignore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*args):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = greenlight.main([str(root), "--format", "markdown", "--strict", *args])
+                return rc, buf.getvalue()
+
+            rc, clean = run()
+            self.assertEqual(rc, 0)
+            self.assertIn("Grade A", clean)
+            self.assertIn("No CI or test findings.", clean)
+            self.assertNotIn("| Severity |", clean)
+
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request]\njobs:\n  test:\n"
+                "    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            (root / "test_app.py").write_text(
+                "import time\ndef test_slow():\n    time.sleep(0.5)\n    time.sleep(0.4)\n",
+                encoding="utf-8",
+            )
+            rc, report = run("--top", "1")
+            self.assertEqual(rc, 1)
+            self.assertIn("CI findings: 2", report)
+            self.assertIn("Test findings: 2", report)
+            self.assertEqual(report.count("| Severity | Rule | Location | Fix |"), 2)
+            self.assertEqual(report.count("Showing 1 of 2 findings."), 2)
+            self.assertIn(r"\${{ github.workflow }}", report)
+            self.assertIn("missing-concurrency", report)
+            self.assertNotIn("missing-timeout-minutes", report)
+            self.assertIn("test_app.py:3", report)
+            self.assertNotIn("test_app.py:4", report)
+            self.assertNotIn(str(root), report)
+
+            rc, ignored = run("--ignore-rule", "missing-concurrency,missing-timeout-minutes,fixed-sleep")
+            self.assertEqual(rc, 0)
+            self.assertEqual(ignored, clean)
+
     def test_sarif_formats_all_findings_with_unique_rules_and_encoded_paths(self) -> None:
         def finding(rule, severity, file, line):
             return {

@@ -1239,6 +1239,92 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertIn("Test Findings", report)
             self.assertIn("Next - Baseline & Affected-Only Commands:", report)
 
+    def test_fail_on_thresholds_keep_advisory_findings_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            (root / "test_app.py").write_text(
+                "import time\nimport yaml\nimport pytest\ndef test_app():\n"
+                "    time.sleep(1)\n    for item in []:\n        yaml.safe_load(item)\n"
+                '    pytest.skip("fixture")\n',
+                encoding="utf-8",
+            )
+
+            def invoke(*flags):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = greenlight.main([tmp, *flags])
+                return code, buf.getvalue()
+
+            high = ("--ignore-rule", "fixed-sleep")
+            medium = ("--ignore-rule", "fixed-sleep,uncached-yaml-load")
+            low = (*medium, "--ignore-rule", "missing-timeout-minutes")
+            cases = (
+                ((), (1, 1, 1)),
+                (high, (0, 1, 1)),
+                (medium, (0, 0, 1)),
+                (low, (0, 0, 0)),
+            )
+            for ignores, expected in cases:
+                for threshold, code in zip(("high", "medium", "low"), expected):
+                    for fmt in ("text", "json", "sarif", "markdown"):
+                        with self.subTest(ignores=ignores, threshold=threshold, format=fmt):
+                            actual, output = invoke("--fail-on", threshold, "--format", fmt,
+                                                    *ignores)
+                            self.assertEqual(actual, code)
+                            self.assertIn("skipped-test", output)
+                            if fmt == "json":
+                                data = json.loads(output)
+                                reported = {f["rule"] for section in ("ci", "tests")
+                                            for f in data[section]["findings"]}
+                                self.assertIn("skipped-test", reported)
+                                if ignores:
+                                    self.assertNotIn("fixed-sleep", reported)
+                            elif fmt == "sarif":
+                                json.loads(output)
+
+            # Without a threshold, preserve legacy advisory and strict behavior.
+            self.assertEqual(invoke()[0], 0)
+            self.assertEqual(invoke("--strict", *medium)[0], 1)
+            self.assertEqual(invoke("--strict", *low)[0], 0)
+            # An explicit threshold selects the failure policy even with --strict.
+            self.assertEqual(invoke("--strict", "--fail-on", "high", *medium)[0], 0)
+
+    def test_fail_on_applies_to_ci_high_and_medium_severity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    timeout-minutes: 10\n    continue-on-error: true\n"
+                "    steps:\n      - run: playwright test\n",
+                encoding="utf-8",
+            )
+            cases = (
+                ("high", [], 1),
+                ("high", ["--ignore-rule", "ci-masked-failure"], 0),
+                ("medium", ["--ignore-rule", "ci-masked-failure"], 1),
+                ("low", ["--ignore-rule", "ci-masked-failure,unsharded-playwright"], 0),
+            )
+            for threshold, flags, expected in cases:
+                with self.subTest(threshold=threshold, flags=flags):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        code = greenlight.main([tmp, "--fail-on", threshold, "--json", *flags])
+                    self.assertEqual(code, expected)
+                    data = json.loads(buf.getvalue())
+                    self.assertEqual(data["tests"]["finding_count"], 0)
+                    actual = {item["severity"] for item in data["ci"]["findings"]}
+                    if not flags:
+                        self.assertEqual(actual, {"high", "medium"})
+
     def test_missing_path_returns_exit_2(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):

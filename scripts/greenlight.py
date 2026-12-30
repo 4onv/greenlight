@@ -8,7 +8,7 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown} | --json] [--output PATH] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown,github} | --json] [--output PATH] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
@@ -40,6 +40,7 @@ import audit_ci  # noqa: E402
 import audit_tests  # noqa: E402
 import ci_history  # noqa: E402
 import detect_stack  # noqa: E402
+import greenlight_config  # noqa: E402
 
 
 # Per-rule diminishing-returns scoring weights: (first_occurrence_pts, max_rule_cap_pts, est_min_saved_per_pr)
@@ -108,6 +109,7 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "/yarn.lock",
     "/turbo.json",
     "/nx.json",
+    "/.greenlight.toml",
     "**/pyproject.toml",
     "/uv.lock",
     "/requirements*.txt",
@@ -133,6 +135,7 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*Test.kt",
     "**/*Test.cs",
     "**/*Tests.cs",
+    *(f"**/*{suffix}" for suffix in audit_tests.CPP_TEST_SUFFIXES),
     "**/*_test.rs",
     "**/tests/**",
 )
@@ -702,6 +705,36 @@ def format_sarif(data: dict[str, Any]) -> str:
     }, indent=2)
 
 
+def format_github_annotations(data: dict[str, Any]) -> str:
+    """Render existing CI and test findings as GitHub Actions workflow commands."""
+    levels = {"high": "error", "medium": "warning", "low": "notice", "info": "notice"}
+
+    def escape_data(value: str) -> str:
+        return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    def escape_property(value: str) -> str:
+        return (
+            escape_data(value)
+            .replace(":", "%3A")
+            .replace(",", "%2C")
+        )
+
+    lines: list[str] = []
+    for section in ("ci", "tests"):
+        for finding in data[section]["findings"]:
+            level = levels.get(finding["severity"], "notice")
+            file_prop = escape_property(str(finding["file"]))
+            line_prop = max(1, int(finding["line"]))
+            title_prop = escape_property(str(finding["rule"]))
+            message = str(finding["message"])
+            fix = str(finding.get("fix") or "")
+            body = f"{message} Fix: {fix}" if fix else message
+            lines.append(
+                f"::{level} file={file_prop},line={line_prop},title={title_prop}::{escape_data(body)}"
+            )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command."
@@ -714,7 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "sarif", "markdown"),
+        choices=("text", "json", "sarif", "markdown", "github"),
         default="text",
         help="Output format (default: text).",
     )
@@ -729,6 +762,12 @@ def main(argv: list[str] | None = None) -> int:
         "--strict",
         action="store_true",
         help="Exit with code 1 if any CI finding or high-severity test finding is reported.",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("high", "medium", "low"),
+        help="Exit with code 1 for CI or test findings at or above this severity. "
+             "Overrides --strict when supplied; info findings remain advisory.",
     )
     parser.add_argument(
         "--top",
@@ -748,16 +787,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", help="GitHub repo `owner/name` for `--with-history`.")
     parser.add_argument("--workflow", help="Filter `--with-history` to a workflow filename.")
     parser.add_argument("--limit", type=int, default=20, help="Runs limit for `--with-history` (default: 20).")
-    parser.add_argument(
-        "--ignore-rule",
-        action="append",
-        default=[],
-        metavar="RULE",
-        help="Ignore a rule ID. Repeat the option or separate IDs with commas.",
-    )
+    greenlight_config.add_ignore_options(parser)
     parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
     args = parser.parse_args(argv)
-    ignored = {rule.strip() for group in args.ignore_rule for rule in group.split(",") if rule.strip()}
 
     target = Path(args.path)
     hist_path = Path(args.history_json) if args.history_json else None
@@ -772,6 +804,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
             return 2
 
+        ignored = greenlight_config.ignore_rules(target, args)
+        if ignored is None:
+            return 2
         data = run_audit(
             target,
             ignore_rules=ignored,
@@ -799,6 +834,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
 
+            ignored = greenlight_config.ignore_rules(tmp_dir, args)
+            if ignored is None:
+                return 2
             data = run_audit(
                 tmp_dir,
                 ignore_rules=ignored,
@@ -824,22 +862,34 @@ def main(argv: list[str] | None = None) -> int:
         report = format_sarif(data)
     elif args.format == "markdown":
         report = format_markdown(data, top=max(1, args.top))
+    elif args.format == "github":
+        report = format_github_annotations(data)
     else:
         report = format_report(data, top=max(1, args.top))
 
     if args.output is None:
-        print(report)
+        if report or args.format != "github":
+            print(report)
     else:
         out_path = Path(args.output)
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with out_path.open("w", encoding="utf-8", newline="\n") as output_file:
-                output_file.write(report.rstrip("\n") + "\n")
+                output_file.write(report.rstrip("\n") + "\n" if report or args.format != "github" else "")
         except OSError as exc:
             print(f"error: cannot write report to {args.output}: {exc}", file=sys.stderr)
             return 2
 
-    if args.strict and data["scorecard"]["strict_fail"]:
+    if args.fail_on is not None:
+        severity_rank = {"low": 1, "medium": 2, "high": 3}
+        threshold = severity_rank[args.fail_on]
+        if any(
+            severity_rank.get(finding.get("severity"), 0) >= threshold
+            for section in ("ci", "tests")
+            for finding in data[section].get("findings", [])
+        ):
+            return 1
+    elif args.strict and data["scorecard"]["strict_fail"]:
         return 1
     return 0
 

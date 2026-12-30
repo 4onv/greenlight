@@ -1137,6 +1137,61 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("error: cannot write report", stderr.getvalue())
 
+    def test_repository_ignore_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n", encoding="utf-8"
+            )
+            (root / "test_app.py").write_text(
+                "import time\ndef test_app():\n    time.sleep(1)\n", encoding="utf-8"
+            )
+            ci_ids = sorted({item["rule"] for item in audit_ci.audit_repo(root)["findings"]})
+            (root / "pyproject.toml").write_text(
+                f'[tool.greenlight]\nignore_rules = {json.dumps(ci_ids + ["fixed-sleep"])}\n',
+                encoding="utf-8",
+            )
+
+            def run(module, *flags):
+                with redirect_stdout(io.StringIO()):
+                    return module.main([tmp, "--strict", *flags])
+
+            for module in (greenlight, audit_ci, audit_tests):
+                with self.subTest(module=module.__name__):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        status = run(module)
+                    if sys.version_info < (3, 11):
+                        self.assertEqual(status, 2)
+                        self.assertIn("3.11", errors.getvalue())
+                    else:
+                        self.assertEqual(status, 0)
+                    self.assertEqual(run(module, "--no-config"), 1)
+
+            config = root / ".greenlight.toml"
+            config.write_text('ignore_rules = ["fixed-sleep"]\n', encoding="utf-8")
+            if sys.version_info >= (3, 11):
+                self.assertEqual(run(greenlight), 1)
+                self.assertEqual(run(greenlight, "--ignore-rule", ",".join(ci_ids)), 0)
+            else:
+                self.assertEqual(run(greenlight, "--no-config"), 1)
+
+    def test_invalid_repository_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / ".greenlight.toml"
+            for value in ("[", '"fixed-sleep"', "[42]"):
+                config.write_text(f"ignore_rules = {value}\n", encoding="utf-8")
+                for module in (greenlight, audit_ci, audit_tests):
+                    with self.subTest(value=value, module=module.__name__):
+                        errors = io.StringIO()
+                        with redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                            self.assertEqual(module.main([tmp]), 2)
+                            self.assertEqual(module.main([tmp, "--no-config"]), 0)
+                        self.assertIn(".greenlight.toml", errors.getvalue())
+
     def test_dogfood_greenlight_repo_scores_grade_a_and_has_valid_icon(self) -> None:
         # Plugin directory icon must be a square PNG (512..2048px)
         icon_path = REPO_ROOT / "assets" / "icon.png"
@@ -1249,6 +1304,92 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertIn("CI Findings", report)
             self.assertIn("Test Findings", report)
             self.assertIn("Next - Baseline & Affected-Only Commands:", report)
+
+    def test_fail_on_thresholds_keep_advisory_findings_visible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            (root / "test_app.py").write_text(
+                "import time\nimport yaml\nimport pytest\ndef test_app():\n"
+                "    time.sleep(1)\n    for item in []:\n        yaml.safe_load(item)\n"
+                '    pytest.skip("fixture")\n',
+                encoding="utf-8",
+            )
+
+            def invoke(*flags):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = greenlight.main([tmp, *flags])
+                return code, buf.getvalue()
+
+            high = ("--ignore-rule", "fixed-sleep")
+            medium = ("--ignore-rule", "fixed-sleep,uncached-yaml-load")
+            low = (*medium, "--ignore-rule", "missing-timeout-minutes")
+            cases = (
+                ((), (1, 1, 1)),
+                (high, (0, 1, 1)),
+                (medium, (0, 0, 1)),
+                (low, (0, 0, 0)),
+            )
+            for ignores, expected in cases:
+                for threshold, code in zip(("high", "medium", "low"), expected):
+                    for fmt in ("text", "json", "sarif", "markdown"):
+                        with self.subTest(ignores=ignores, threshold=threshold, format=fmt):
+                            actual, output = invoke("--fail-on", threshold, "--format", fmt,
+                                                    *ignores)
+                            self.assertEqual(actual, code)
+                            self.assertIn("skipped-test", output)
+                            if fmt == "json":
+                                data = json.loads(output)
+                                reported = {f["rule"] for section in ("ci", "tests")
+                                            for f in data[section]["findings"]}
+                                self.assertIn("skipped-test", reported)
+                                if ignores:
+                                    self.assertNotIn("fixed-sleep", reported)
+                            elif fmt == "sarif":
+                                json.loads(output)
+
+            # Without a threshold, preserve legacy advisory and strict behavior.
+            self.assertEqual(invoke()[0], 0)
+            self.assertEqual(invoke("--strict", *medium)[0], 1)
+            self.assertEqual(invoke("--strict", *low)[0], 0)
+            # An explicit threshold selects the failure policy even with --strict.
+            self.assertEqual(invoke("--strict", "--fail-on", "high", *medium)[0], 0)
+
+    def test_fail_on_applies_to_ci_high_and_medium_severity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    timeout-minutes: 10\n    continue-on-error: true\n"
+                "    steps:\n      - run: playwright test\n",
+                encoding="utf-8",
+            )
+            cases = (
+                ("high", [], 1),
+                ("high", ["--ignore-rule", "ci-masked-failure"], 0),
+                ("medium", ["--ignore-rule", "ci-masked-failure"], 1),
+                ("low", ["--ignore-rule", "ci-masked-failure,unsharded-playwright"], 0),
+            )
+            for threshold, flags, expected in cases:
+                with self.subTest(threshold=threshold, flags=flags):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        code = greenlight.main([tmp, "--fail-on", threshold, "--json", *flags])
+                    self.assertEqual(code, expected)
+                    data = json.loads(buf.getvalue())
+                    self.assertEqual(data["tests"]["finding_count"], 0)
+                    actual = {item["severity"] for item in data["ci"]["findings"]}
+                    if not flags:
+                        self.assertEqual(actual, {"high", "medium"})
 
     def test_missing_path_returns_exit_2(self) -> None:
         err = io.StringIO()
@@ -1416,6 +1557,117 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             self.assertEqual([r["ruleId"] for r in actual], [f["rule"] for f in findings])
             self.assertEqual(run("--format", "sarif")[0], 0)
             self.assertEqual(run("--format", "text", "--strict")[0], 1)
+
+    def test_format_github_annotations_mapping_and_escaping(self) -> None:
+        empty = greenlight.format_github_annotations({
+            "ci": {"findings": []}, "tests": {"findings": []},
+        })
+        self.assertEqual(empty, "")
+
+        rendered = greenlight.format_github_annotations({
+            "ci": {
+                "findings": [
+                    {
+                        "severity": "high",
+                        "rule": "ci:rule,100%",
+                        "file": ".github/workflows/ci,test:100%.yml",
+                        "line": 0,
+                        "message": "Bad 100% config\r\nsecond line",
+                        "fix": "Use pinned%SHA\nnext",
+                    },
+                    {
+                        "severity": "medium",
+                        "rule": "ci-timeout",
+                        "file": ".github/workflows/ci.yml",
+                        "line": 12,
+                        "message": "Missing timeout",
+                        "fix": "Add timeout-minutes",
+                    },
+                ],
+            },
+            "tests": {
+                "findings": [
+                    {
+                        "severity": "low",
+                        "rule": "test-sleep",
+                        "file": "tests/test_app.py",
+                        "line": 7,
+                        "message": "Avoid sleep",
+                        "fix": "Mock clock",
+                    },
+                    {
+                        "severity": "info",
+                        "rule": "test-note",
+                        "file": "tests/test_b.py",
+                        "line": 3,
+                        "message": "Informational note",
+                        "fix": "",
+                    },
+                ],
+            },
+        })
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(
+            lines[0],
+            "::error file=.github/workflows/ci%2Ctest%3A100%25.yml,line=1,title=ci%3Arule%2C100%25::"
+            "Bad 100%25 config%0D%0Asecond line Fix: Use pinned%25SHA%0Anext",
+        )
+        self.assertEqual(
+            lines[1],
+            "::warning file=.github/workflows/ci.yml,line=12,title=ci-timeout::Missing timeout Fix: Add timeout-minutes",
+        )
+        self.assertEqual(
+            lines[2],
+            "::notice file=tests/test_app.py,line=7,title=test-sleep::Avoid sleep Fix: Mock clock",
+        )
+        self.assertEqual(
+            lines[3],
+            "::notice file=tests/test_b.py,line=3,title=test-note::Informational note",
+        )
+
+    def test_github_format_cli_clean_strict_and_ignore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*args):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = greenlight.main([str(root), *args])
+                return rc, buf.getvalue()
+
+            rc, output = run("--format", "github", "--strict")
+            self.assertEqual(rc, 0)
+            self.assertEqual(output, "")
+
+            (root / "test_app.py").write_text(
+                "import time\ndef test_slow():\n    time.sleep(0.5)\n",
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request]\njobs:\n  test:\n"
+                "    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/checkout@v7\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+
+            json_rc, json_out = run("--format", "json", "--strict")
+            gh_rc, gh_out = run("--format", "github", "--strict")
+            self.assertEqual((json_rc, gh_rc), (1, 1))
+            findings = (
+                json.loads(json_out)["ci"]["findings"]
+                + json.loads(json_out)["tests"]["findings"]
+            )
+            gh_lines = gh_out.strip().splitlines()
+            self.assertEqual(len(gh_lines), len(findings))
+            self.assertTrue(all(line.startswith(("::error ", "::warning ", "::notice ")) for line in gh_lines))
+
+            ignored_rule = findings[0]["rule"]
+            _, filtered_out = run("--format", "github", "--ignore-rule", ignored_rule)
+            self.assertNotIn(f"title={ignored_rule}::", filtered_out)
+            self.assertEqual(run("--format", "github")[0], 0)
 
 
 class V200AuditCiAndFalsePositiveTests(unittest.TestCase):
@@ -4603,6 +4855,60 @@ class V270GuardrailTamperAndLogTests(unittest.TestCase):
                     os.environ.pop("GREENLIGHT_GUARDRAIL_BLOCK", None)
                 else:
                     os.environ["GREENLIGHT_GUARDRAIL_BLOCK"] = prev_block
+
+
+class GoogleTestFiles(unittest.TestCase):
+    CODE = (
+        "TEST(DISABLED_Cart, Total) { EXPECT_EQ(1'000, total); sleep(1); }\n"
+        "TEST_F(Cart,\n  DISABLED_Stock) { ASSERT_TRUE(ok); usleep(20); }\n"
+        "TEST_P(Cart, Load) { GTEST_SKIP(); ASSERT_GE(count, 0); }\n"
+        "TYPED_TEST(Cart, Price) { std::this_thread::sleep_for(2s); EXPECT_FALSE(empty); }\n"
+    )
+    EXAMPLES = (
+        'auto raw = R"sql(\nTEST(Cart, DISABLED_Load) { sleep(1); }\n)sql";\n'
+        '// TEST(DISABLED_Cart, Total) { sleep(1); }\n'
+        '/*\nGTEST_SKIP(); usleep(2); EXPECT_EQ(1, total);\n*/\n'
+        'auto example = "TEST_F(Cart, DISABLED_Load) { ASSERT_TRUE(ok); std::this_thread::sleep_for(1s); }";\n'
+    )
+
+    def test_file_names_and_metrics(self) -> None:
+        for suffix in ("_test.cc", "_test.cpp", "_unittest.cc", "_unittest.cpp", "Test.cpp"):
+            name = "Cart" + suffix
+            with self.subTest(name=name):
+                self.assertIn("**/*" + suffix, greenlight._SPARSE_CHECKOUT_PATTERNS)
+                self.assertEqual(audit_tests.classify_test_file(Path(name)), "cpp")
+                kind, metrics = verify_integrity.measure_text(name, self.CODE + self.EXAMPLES)
+                self.assertEqual(kind, "test")
+                counts = tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips"))
+                self.assertEqual(counts, (4, 4, 2, 3))
+        self.assertIsNone(verify_integrity.measure_text("Cart.cpp", self.CODE))
+
+    def test_audit_flags_only_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.cc").write_text(self.CODE + self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["scanned_by_stack"]["cpp"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(1, "skipped-test"), (2, "skipped-test"), (4, "skipped-test"),
+             (1, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")],
+        )
+
+    def test_hook(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_test.cpp", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in ("TEST_P(DISABLED_Cart, A)", "TYPED_TEST(Cart, DISABLED_B)", "GTEST_SKIP();",
+                     "sleep(1);", "usleep(5);", "std::this_thread::sleep_for(1s);"):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertFalse(edit(self.EXAMPLES))
+        self.assertIn("deleted tests", edit("", "TEST_F(Cart, A) {}"))
+        self.assertIn("weakened assertions", edit("EXPECT_TRUE(ok);", "ASSERT_EQ(1, total);"))
 
 
 class CSharpTestFiles(unittest.TestCase):

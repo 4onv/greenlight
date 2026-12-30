@@ -702,6 +702,36 @@ def format_sarif(data: dict[str, Any]) -> str:
     }, indent=2)
 
 
+def format_github_annotations(data: dict[str, Any]) -> str:
+    """Render existing CI and test findings as GitHub Actions workflow commands."""
+    levels = {"high": "error", "medium": "warning", "low": "notice", "info": "notice"}
+
+    def escape_data(value: str) -> str:
+        return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    def escape_property(value: str) -> str:
+        return (
+            escape_data(value)
+            .replace(":", "%3A")
+            .replace(",", "%2C")
+        )
+
+    lines: list[str] = []
+    for section in ("ci", "tests"):
+        for finding in data[section]["findings"]:
+            level = levels.get(finding["severity"], "notice")
+            file_prop = escape_property(str(finding["file"]))
+            line_prop = max(1, int(finding["line"]))
+            title_prop = escape_property(str(finding["rule"]))
+            message = str(finding["message"])
+            fix = str(finding.get("fix") or "")
+            body = f"{message} Fix: {fix}" if fix else message
+            lines.append(
+                f"::{level} file={file_prop},line={line_prop},title={title_prop}::{escape_data(body)}"
+            )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run Greenlight's unified stack, CI, test-suite, and optional live CI history audit in one command."
@@ -714,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "sarif", "markdown"),
+        choices=("text", "json", "sarif", "markdown", "github"),
         default="text",
         help="Output format (default: text).",
     )
@@ -823,6 +853,10 @@ def main(argv: list[str] | None = None) -> int:
         print(format_sarif(data))
     elif args.format == "markdown":
         print(format_markdown(data, top=max(1, args.top)))
+    elif args.format == "github":
+        annotations = format_github_annotations(data)
+        if annotations:
+            print(annotations)
     else:
         print(format_report(data, top=max(1, args.top)))
 

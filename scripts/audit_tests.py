@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import re
 import sys
 import time
+import tokenize
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -151,7 +153,9 @@ PY_FALLBACK_SUBPROC_RE = re.compile(
 )
 PY_FALLBACK_BROWSER_RE = re.compile(r"\b(?:chromium|firefox|webkit)\.launch\s*\(")
 PY_FALLBACK_SKIP_RE = re.compile(
-    r"@pytest\.mark\.(?:skip|xfail)\b|\bpytest\.skip\s*\("
+    r"@pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\("
+    r"|@(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b"
+    r"|\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b"
 )
 
 
@@ -380,8 +384,10 @@ def _decorator_has_autouse(dec: ast.AST) -> bool:
 def _decorator_skip_kind(dec: ast.AST) -> str | None:
     target = dec.func if isinstance(dec, ast.Call) else dec
     chain = _attr_chain(target)
-    if len(chain) >= 2 and chain[-2] == "mark" and chain[-1] in {"skip", "xfail"}:
+    if len(chain) >= 2 and chain[-2] == "mark" and chain[-1] in {"skip", "skipif", "xfail"}:
         return f"@pytest.mark.{chain[-1]}"
+    if chain and chain[:-1] in ([], ["unittest"]) and chain[-1] in {"skip", "skipIf", "skipUnless", "expectedFailure"}:
+        return "@" + ".".join(chain)
     return None
 
 
@@ -640,17 +646,49 @@ class _PythonTestVisitor(ast.NodeVisitor):
             self._check_magic_count(node.lineno, node.args[0], node.args[1])
             self._check_magic_count(node.lineno, node.args[1], node.args[0])
 
-        # 5. Skipped tests via pytest.skip(...)
-        if chain == ["pytest", "skip"]:
+        # 5. Runtime skips and expected failures
+        if chain in (["pytest", "skip"], ["pytest", "xfail"]) or (len(chain) >= 2 and chain[-1] == "skipTest"):
             self._add(
                 "skipped-test",
                 "info",
                 node.lineno,
-                "Test calls `pytest.skip(...)`.",
+                f"Test calls `{'.'.join(chain)}(...)`.",
                 "Audit whether this skip hides a slow or flaky test; fix the underlying bottleneck rather than silently weakening coverage.",
             )
 
         self.generic_visit(node)
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+        if exc is not None and _attr_chain(exc)[-1:] == ["SkipTest"]:
+            self._add(
+                "skipped-test",
+                "info",
+                node.lineno,
+                "Test raises `SkipTest`.",
+                "Audit whether this skip hides a slow or flaky test.",
+            )
+        self.generic_visit(node)
+
+
+def _python_code(text: str) -> str:
+    """Blank comments and strings without moving lines, even in incomplete edits."""
+    lines = text.split("\n")
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type not in (tokenize.STRING, tokenize.COMMENT):
+                continue
+            (start, left), (end, right) = token.start, token.end
+            for row in range(start, end + 1):
+                line = lines[row - 1]
+                lo = left if row == start else 0
+                hi = right if row == end else len(line)
+                # Keep a value after return so the hook won't flag a bare return.
+                value = '""' if token.type == tokenize.STRING and row == start else ""
+                lines[row - 1] = line[:lo] + value.ljust(hi - lo) + line[hi:]
+    except (tokenize.TokenError, IndentationError):
+        pass  # Keep the tokens read before the syntax error.
+    return "\n".join(lines)
 
 
 def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
@@ -659,7 +697,7 @@ def _audit_python_file(rel_path: str, path: Path, text: str) -> list[Finding]:
     try:
         tree = ast.parse(text, filename=rel_path)
     except SyntaxError:
-        return _audit_python_fallback(rel_path, is_conftest, lines)
+        return _audit_python_fallback(rel_path, is_conftest, _python_code(text).splitlines())
 
     visitor = _PythonTestVisitor(rel_path, is_conftest, lines)
     visitor.visit(tree)

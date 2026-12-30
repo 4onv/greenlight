@@ -72,7 +72,7 @@ _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
 _RUST_SKIP_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 _PY_FALLBACK_SKIP_RE = re.compile(
-    r"\bpytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\(|@(?:unittest\.)?skip(?:If|Unless)?\b"
+    r"\bpytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\(|@(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b"
     r"|\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b"
 )
 _PY_SKIP_MARKS = frozenset({"skip", "skipif", "xfail"})
@@ -126,7 +126,7 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
         tests = len(re.findall(r"^\s*(?:async\s+)?def\s+test_\w+\s*\(", text, re.M))
         asserts = guardrail_hook._count_matches(text, guardrail_hook.ASSERTION_PATTERNS["py"], True)
         strict_a = guardrail_hook._count_matches(text, guardrail_hook.STRICT_ASSERTION_PATTERNS["py"], True)
-        skips = len(_PY_FALLBACK_SKIP_RE.findall(text))
+        skips = len(_PY_FALLBACK_SKIP_RE.findall(audit_tests._python_code(text)))
         early_ret = len(re.findall(r"^\s+return(?:\s+None)?\s*$", text, re.M))
         return {
             "tests": tests,
@@ -186,25 +186,17 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
             exc_chain = audit_tests._attr_chain(exc)
             if exc_chain and exc_chain[-1] == "SkipTest":
                 skips += 1
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not isinstance(node, ast.ClassDef) and node.name.startswith("test_"):
                 tests += 1
                 if _func_has_early_return(node):
                     early_returns += 1
             for dec in node.decorator_list:
                 target = dec.func if isinstance(dec, ast.Call) else dec
                 chain = audit_tests._attr_chain(target)
-                if len(chain) >= 2 and chain[-2] == "mark" and chain[-1] in {"skip", "skipif", "xfail"}:
+                if len(chain) >= 2 and chain[-2] == "mark" and chain[-1] in _PY_SKIP_MARKS:
                     skips += 1
-                elif chain and chain[-1] in {"skip", "skipIf", "skipUnless"}:
-                    skips += 1
-        elif isinstance(node, ast.ClassDef):
-            for dec in node.decorator_list:
-                target = dec.func if isinstance(dec, ast.Call) else dec
-                chain = audit_tests._attr_chain(target)
-                if len(chain) >= 2 and chain[-2] == "mark" and chain[-1] in {"skip", "skipif", "xfail"}:
-                    skips += 1
-                elif chain and chain[-1] in {"skip", "skipIf", "skipUnless"}:
+                elif chain and chain[-1] in {"skip", "skipIf", "skipUnless", "expectedFailure"}:
                     skips += 1
         elif isinstance(node, ast.Assert):
             assertions += 1

@@ -64,6 +64,8 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "unsharded-playwright": (7.0, 12.0, 3.0),
     "missing-paths-filter": (5.0, 10.0, 2.0),
     "missing-node-cache": (6.0, 12.0, 0.8),
+    "missing-java-cache": (6.0, 12.0, 1.0),
+    "missing-dotnet-cache": (6.0, 12.0, 1.0),
     "missing-uv-cache": (5.0, 10.0, 0.8),
     "uv-cache-prunes-wheels": (4.0, 8.0, 1.0),
     "missing-go-cache": (6.0, 12.0, 1.0),

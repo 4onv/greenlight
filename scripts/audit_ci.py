@@ -908,7 +908,7 @@ def _workflow_has_ci_work(
             return True
         if re.search(r"\b(?:pytest|cargo|go\s+test|vitest|jest|playwright|mypy|ruff|oxlint|tsc|tsgo|eslint|docker\s+build)\b", runs, re.I):
             return True
-        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-uv", "setup-bun", "setup-rust-toolchain", "rust-cache", "build-push-action")):
+        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-java", "setup-dotnet", "setup-uv", "setup-bun", "setup-rust-toolchain", "rust-cache", "build-push-action")):
             return True
     return False
 
@@ -1702,6 +1702,52 @@ def _audit_job_caches_and_footguns(
                     job=job.job_id,
                     message=f"Job `{job.job_id}` installs Node packages without `actions/setup-node` `cache:`.",
                     fix="Add `cache: pnpm` (or `npm`/`yarn`) to `actions/setup-node@v7`.",
+                )
+            )
+
+    # 5c2. JVM package managers
+    setup_java = next(
+        (s for s in expanded_steps if "actions/setup-java" in s.uses.lower()), None
+    )
+    java_builds = bool(re.search(r"(?<![\w./-])(?:mvn|\./mvnw|gradle|\./gradlew|sbt)(?![\w./-])", all_runs))
+    if setup_java is not None and java_builds and not is_release_job:
+        java_cache = setup_java.with_map.get("cache", "").strip().lower()
+        external_cache = any(
+            s is not setup_java
+            and any(tok in s.uses.lower() for tok in ("cache", "gradle/actions/setup-gradle"))
+            for s in expanded_steps
+        )
+        if not java_cache and not external_cache:
+            findings.append(
+                Finding(
+                    rule="missing-java-cache",
+                    severity="medium",
+                    file=wf.path,
+                    line=setup_java.line,
+                    job=job.job_id,
+                    message=f"Job `{job.job_id}` runs a Maven, Gradle, or SBT command without `actions/setup-java` `cache:`.",
+                    fix="Add `cache: maven`, `cache: gradle`, or `cache: sbt` to `actions/setup-java`.",
+                )
+            )
+
+    setup_dotnet = next(
+        (s for s in expanded_steps if "actions/setup-dotnet" in s.uses.lower()), None
+    )
+    dotnet_builds = bool(re.search(r"\bdotnet\s+(?:restore|build|test)\b", all_runs))
+    if setup_dotnet is not None and dotnet_builds and not is_release_job:
+        external_cache = any(
+            s is not setup_dotnet and "cache" in s.uses.lower() for s in expanded_steps
+        )
+        if setup_dotnet.with_map.get("cache", "").strip().lower() != "true" and not external_cache:
+            findings.append(
+                Finding(
+                    rule="missing-dotnet-cache",
+                    severity="medium",
+                    file=wf.path,
+                    line=setup_dotnet.line,
+                    job=job.job_id,
+                    message=f"Job `{job.job_id}` runs `dotnet restore/build/test` without `actions/setup-dotnet` `cache: true`.",
+                    fix="Set `cache: true` on `actions/setup-dotnet` and provide `cache-dependency-path` for your project lock files.",
                 )
             )
 

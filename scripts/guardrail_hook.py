@@ -2,7 +2,7 @@
 """Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
-  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, Rust):
+  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
        `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
@@ -53,7 +53,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS or C# test edit."""
+    """Load shared test helpers on the first JS/TS, C# or C++ test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -120,6 +120,7 @@ def classify_file(file_path: str) -> str | None:
         or GO_TEST_RE.match(name)
         or JAVA_TEST_RE.match(name)
         or name.endswith(("Test.cs", "Tests.cs"))
+        or (name.endswith((".cc", ".cpp")) and name.endswith(_audit_tests().CPP_TEST_SUFFIXES))
         or RUST_TEST_NAME_RE.match(name)
     ):
         return "test"
@@ -257,6 +258,7 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "java": re.compile(
         r"(?:\bassert[A-Z]\w*\s*\(|\bAssertions\.\w+\s*\(|\bassertThat\s*\(|\bverify\s*\()",
     ),
+    "cpp": re.compile(r"\b(?:EXPECT|ASSERT)_[A-Z0-9_]+\s*\("),
     "cs": re.compile(
         r"(?:\b(?:Classic|Collection|String)?Assert\.(?!(?:Skip|Ignore)\b)[A-Z]\w*"
         r"|\.Should\s*\(\s*\)\.\w+)\s*(?:<[^>]+>)?\s*\(",
@@ -281,6 +283,7 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "java": re.compile(
         r"(?:\b(?:assertEquals|assertNotEquals|assertSame|assertArrayEquals|assertThrows)\s*\(|\bassertThat\s*\([^\n]*\)\.(?:isEqualTo|contains|hasSize))",
     ),
+    "cpp": re.compile(r"\b(?:EXPECT|ASSERT)_(?:EQ|NE|LT|LE|GT|GE|STREQ|STRNE|STRCASEEQ|STRCASENE|FLOAT_EQ|DOUBLE_EQ|NEAR)\s*\("),
     "cs": re.compile(
         r"(?:\b(?:Classic|Collection|String)?Assert\.(?:(?:Are)?(?:Not)?(?:Equal|Same)|That|Contains|Throws(?:Async)?)"
         r"|\.Should\s*\(\s*\)\.(?:Be|NotBe|BeEquivalentTo|Equal|Contain|HaveCount|Throw))\s*(?:<[^>]+>)?\s*\(",
@@ -295,6 +298,7 @@ TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
     "js": re.compile(r"(?:^|[;{])\s*(?:await\s+)?(?:(?:\bt\.)?test|it)\s*\("),
     "go": re.compile(r"^\s*func\s+Test\w*\s*\("),
     "java": re.compile(r"^\s*@Test\b"),
+    "cpp": re.compile(r"\b(?:TEST(?:_F|_P)?|TYPED_TEST)\s*\("),
     "cs": re.compile(r"\[(?:[^\[\]]*,)?\s*(?:\w+\.)*(?:Fact|Theory|Test|TestMethod)(?:Attribute)?\b"),
     "rs": re.compile(r"^\s*#\[(?:tokio::|async_std::)?test\b"),
 }
@@ -310,6 +314,8 @@ def _lang_for_test_file(file_path: str) -> str:
         return "java"
     if low.endswith(".cs"):
         return "cs"
+    if low.endswith((".cc", ".cpp")):
+        return "cpp"
     if low.endswith(".rs"):
         return "rs"
     return "js"
@@ -1120,7 +1126,14 @@ def _analyze_file_edits(
         old_tests = new_tests = 0
         has_old_context = False
         js = _audit_tests() if lang == "js" else None
-        cs = _audit_tests() if lang == "cs" else None
+        c_family = _audit_tests() if lang in {"cs", "cpp"} else None
+        if c_family is not None:
+            if lang == "cpp":
+                skip_re, sleep_re = c_family.CPP_SKIP_RE, c_family.CPP_SLEEP_RE
+                skip_label = "GoogleTest skip or disabled test"
+            else:
+                skip_re, sleep_re = c_family.CSHARP_SKIP_RE, c_family.CSHARP_SLEEP_RE
+                skip_label = "C# test skip or ignore"
         focus_names = (
             js.js_focus_names(full_text if full_text is not None else "\n".join(new_s for _, new_s in pairs))
             if js is not None
@@ -1128,13 +1141,13 @@ def _analyze_file_edits(
         )
 
         for old_s, new_s in pairs:
-            if cs is not None:
-                old_s = cs._strip_c_style_comments(old_s, blank_strings=True)
-                new_s = cs._strip_c_style_comments(new_s, blank_strings=True)
-                # Compare whole snippets so a wrapped Skip argument still has its attribute context.
-                if Counter(cs.CSHARP_SKIP_RE.findall(new_s)) - Counter(cs.CSHARP_SKIP_RE.findall(old_s)):
-                    add_hit("C# test skip or ignore")
-                for wait in Counter(cs.CSHARP_SLEEP_RE.findall(new_s)) - Counter(cs.CSHARP_SLEEP_RE.findall(old_s)):
+            if c_family is not None:
+                old_s = c_family._strip_c_style_comments(old_s, blank_strings=True, cpp=lang == "cpp")
+                new_s = c_family._strip_c_style_comments(new_s, blank_strings=True, cpp=lang == "cpp")
+                # Compare whole snippets so wrapped attributes and macros keep their context.
+                if Counter(skip_re.findall(new_s)) - Counter(skip_re.findall(old_s)):
+                    add_hit(skip_label)
+                for wait in Counter(sleep_re.findall(new_s)) - Counter(sleep_re.findall(old_s)):
                     add_hit(wait)
             for raw in _added_lines(old_s, new_s):
                 code = _strip_comment(raw, is_hash)

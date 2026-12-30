@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, and Rust using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, and Rust using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -123,6 +123,14 @@ CSHARP_SKIP_RE = re.compile(
 )
 CSHARP_SLEEP_RE = re.compile(r"\b(?:Thread\.Sleep|Task\.Delay)\s*\(")
 
+CPP_TEST_SUFFIXES = ("_test.cc", "_test.cpp", "_unittest.cc", "_unittest.cpp", "Test.cpp")
+CPP_RAW_STRING_RE = re.compile(r'R"([^()\s\\]{0,16})\(')
+CPP_SKIP_RE = re.compile(
+    r"\b(?:TEST(?:_F|_P)?|TYPED_TEST)\s*\(\s*(?:\w+\s*,\s*)?DISABLED_"
+    r"|\bGTEST_SKIP\s*\("
+)
+CPP_SLEEP_RE = re.compile(r"\b(?:std::this_thread::sleep_for|u?sleep)\s*\(")
+
 RUST_IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 
 # Fallback regexes for Python files with syntax errors
@@ -149,7 +157,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'rust') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -161,6 +169,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "java"
     if name.endswith(("Test.cs", "Tests.cs")):
         return "csharp"
+    if name.endswith(CPP_TEST_SUFFIXES):
+        return "cpp"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -180,7 +190,7 @@ def _safe_read(path: Path) -> str:
         return ""
 
 
-def _strip_c_style_comments(text: str, *, blank_strings: bool = False) -> str:
+def _strip_c_style_comments(text: str, *, blank_strings: bool = False, cpp: bool = False) -> str:
     """Replace // and /* */ comments with spaces while preserving newlines and string literals.
 
     With ``blank_strings``, the contents of string literals become spaces too (the quotes and
@@ -214,6 +224,24 @@ def _strip_c_style_comments(text: str, *, blank_strings: bool = False) -> str:
                 out.append(keep(ch))
             i += 1
             continue
+
+        if cpp and ch == "'" and i and text[i - 1].isdigit() and nxt.isdigit():
+            # Decimal digit separator, e.g. 1'000.
+            out.append(ch)
+            i += 1
+            continue
+
+        if cpp and ch == "R" and nxt == '"':
+            # C++ raw strings can contain both unescaped quotes and newlines.
+            raw = CPP_RAW_STRING_RE.match(text, i)
+            if raw:
+                terminator = ")" + raw[1] + '"'
+                end = text.find(terminator, raw.end())
+                if end != -1:
+                    end += len(terminator)
+                    out.extend(keep(c) for c in text[i:end])
+                    i = end
+                    continue
 
         if ch in {"'", '"', "`"}:
             in_str = ch
@@ -804,10 +832,10 @@ def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
-def _audit_csharp_file(rel_path: str, text: str) -> list[Finding]:
-    cleaned = _strip_c_style_comments(text, blank_strings=True)
+def _audit_c_family_file(rel_path: str, text: str, stack: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, cpp=stack == "cpp")
     findings: list[Finding] = []
-    for pattern, rule, severity, message, fix in (
+    rules = (
         (
             CSHARP_SLEEP_RE, "fixed-sleep", "high", "Fixed wait in a C# test.",
             "Await the operation or use a controllable clock instead of Thread.Sleep or Task.Delay.",
@@ -816,7 +844,19 @@ def _audit_csharp_file(rel_path: str, text: str) -> list[Finding]:
             CSHARP_SKIP_RE, "skipped-test", "info", "Skipped or ignored C# test.",
             "Check why this test is skipped and restore coverage when possible.",
         ),
-    ):
+    )
+    if stack == "cpp":
+        rules = (
+            (
+                CPP_SLEEP_RE, "fixed-sleep", "high", "Fixed wait in a GoogleTest test.",
+                "Wait for a condition or inject a controllable clock instead of sleeping.",
+            ),
+            (
+                CPP_SKIP_RE, "skipped-test", "info", "Disabled or skipped GoogleTest test.",
+                "Check why this test is skipped and restore coverage when possible.",
+            ),
+        )
+    for pattern, rule, severity, message, fix in rules:
         line, offset = 1, 0
         for match in pattern.finditer(cleaned):
             line += cleaned.count("\n", offset, match.start())
@@ -958,7 +998,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "rust": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -985,8 +1025,8 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_go_file(rel, text))
         elif stack == "java":
             findings.extend(_audit_java_file(rel, text))
-        elif stack == "csharp":
-            findings.extend(_audit_csharp_file(rel, text))
+        elif stack in {"csharp", "cpp"}:
+            findings.extend(_audit_c_family_file(rel, text, stack))
         elif stack == "rust":
             findings.extend(_audit_rust_file(rel, text))
 

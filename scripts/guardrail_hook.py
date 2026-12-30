@@ -164,6 +164,7 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest.skip(", re.compile(r"\bpytest\.skip\s*\(")),
     ("pytest.xfail(", re.compile(r"\bpytest\.xfail\s*\(")),
     ("@unittest.skip", re.compile(r"@(?:unittest\.)?skip(?:If|Unless)?\b")),
+    ("@unittest.expectedFailure", re.compile(r"@(?:unittest\.)?expectedFailure\b")),
     # Non-decorator marks: `pytestmark = pytest.mark.skip` skips a whole module,
     # `pytest.param(..., marks=pytest.mark.xfail)` skips a single case.
     ("pytest.mark.skip/xfail", re.compile(r"(?<!@)\bpytest\.mark\.(?:skip|skipif|xfail)\b")),
@@ -1149,7 +1150,12 @@ def _analyze_file_edits(
                     add_hit(skip_label)
                 for wait in Counter(sleep_re.findall(new_s)) - Counter(sleep_re.findall(old_s)):
                     add_hit(wait)
-            for raw in _added_lines(old_s, new_s):
+            if lang == "py":
+                python = _audit_tests()
+                added = _added_lines(python._python_code(old_s), python._python_code(new_s))
+            else:
+                added = _added_lines(old_s, new_s)
+            for raw in added:
                 code = _strip_comment(raw, is_hash)
                 if not code:
                     continue

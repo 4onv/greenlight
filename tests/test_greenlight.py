@@ -4622,6 +4622,47 @@ class PythonModuleAndRuntimeSkipTests(unittest.TestCase):
         assert measured is not None
         return measured[1]["skips"]
 
+    def test_skip_findings_and_counts_with_and_without_ast(self) -> None:
+        text = (
+            "from unittest import expectedFailure\n"
+            "@pytest.mark.skipif(True, reason='x')\n"
+            "@unittest.skip('later')\n"
+            "@unittest.skipIf(True, 'later')\n"
+            "@unittest.skipUnless(False, 'later')\n"
+            "@unittest.expectedFailure\n"
+            "class TestCase(unittest.TestCase):\n"
+            "    @expectedFailure\n"
+            "    def test_name(self):\n"
+            "        pytest.xfail('later')\n"
+            "        self.skipTest('later')\n"
+            "        raise unittest.SkipTest('later')\n"
+            "        raise unittest.SkipTest\n"
+            "        # @expectedFailure\n"
+            "        note = '@unittest.expectedFailure pytest.xfail()'\n"
+        )
+        for suffix in ("", "def broken(:\n"):
+            with self.subTest(suffix=suffix):
+                findings = audit_tests._audit_python_file("test_mod.py", Path("test_mod.py"), text + suffix)
+                self.assertEqual([f.line for f in findings if f.rule == "skipped-test"], [2, 3, 4, 5, 6, 8, 10, 11, 12, 13])
+                self.assertEqual(self._skips(text + suffix), 10)
+
+    def test_integrity_keeps_aliased_unittest_skips(self) -> None:
+        text = "import unittest as ut\n@ut.skipIf(True, 'later')\ndef test_other(): pass\n"
+        self.assertEqual(self._skips(text), 1)
+
+    def test_hook_ignores_expected_failure_in_comments_and_strings(self) -> None:
+        payload = json.dumps({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": "tests/test_mod.py",
+                "content": "# @expectedFailure\ndef helper():\n    return '@unittest.expectedFailure'\n",
+            },
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            guardrail_hook.main(payload)
+        self.assertEqual(buf.getvalue().strip(), "")
+
     def test_clean_file_has_no_skips(self) -> None:
         self.assertEqual(self._skips(self.CLEAN), 0)
 
@@ -4666,6 +4707,8 @@ class PythonModuleAndRuntimeSkipTests(unittest.TestCase):
             ("pytestmark = pytest.mark.skip(reason='later')", "pytest.mark.skip/xfail"),
             ("pytestmark = [pytest.mark.xfail]", "pytest.mark.skip/xfail"),
             ("self.skipTest('flaky')", "skipTest("),
+            ("@unittest.expectedFailure", "@unittest.expectedFailure"),
+            ("@expectedFailure", "@unittest.expectedFailure"),
             ("raise unittest.SkipTest('later')", "raise SkipTest"),
         ]
         for snippet, label in cases:

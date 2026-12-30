@@ -436,6 +436,79 @@ class DetectStackTests(unittest.TestCase):
 
 
 class AuditCiTests(unittest.TestCase):
+    def test_java_and_dotnet_cache_rules_and_boundaries(self) -> None:
+        wf_yaml = """\
+name: JVM and .NET CI
+on: [push, pull_request]
+jobs:
+  java-missing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - run: ./mvnw test
+  java-cached:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: gradle }
+      - run: ./gradlew test
+  java-external-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+      - uses: gradle/actions/setup-gradle@v4
+      - run: gradle test
+  java-word-boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+      - run: echo mvnwrapper gradleish ./mvnw-extra sbt2
+  dotnet-missing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+      - run: dotnet test
+  dotnet-disabled:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { cache: false }
+      - run: dotnet restore
+  dotnet-cached:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with: { cache: true }
+      - run: dotnet build
+  dotnet-external-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+      - uses: actions/cache@v4
+      - run: dotnet test
+  java-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+      - run: ./mvnw package
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(wf_yaml, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                audit_ci.main([str(root), "--json"])
+            data = json.loads(buf.getvalue())
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+            self.assertIn(("java-missing", "missing-java-cache"), pairs)
+            self.assertIn(("dotnet-missing", "missing-dotnet-cache"), pairs)
+            self.assertIn(("dotnet-disabled", "missing-dotnet-cache"), pairs)
+            for clean_job in ("java-cached", "java-external-cache", "java-word-boundary", "dotnet-cached", "dotnet-external-cache", "java-release"):
+                self.assertFalse(any(job == clean_job and rule in {"missing-java-cache", "missing-dotnet-cache"} for job, rule in pairs), clean_job)
+
     def test_broken_workflow_triggers_all_expected_rules(self) -> None:
         broken_yaml = """\
 name: Broken CI

@@ -1071,6 +1071,72 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_output_writes_all_formats_to_nested_utf8_files(self) -> None:
+        # The report includes the elapsed time, so freeze the clock to compare two runs.
+        frozen_clock = mock.patch.object(greenlight.time, "perf_counter", return_value=0.0)
+        with frozen_clock, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for report_format in ("text", "json", "sarif", "markdown"):
+                with self.subTest(format=report_format):
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        rc_stdout = greenlight.main([str(root), "--format", report_format])
+                    out_path = Path(tmp) / "new" / report_format / "report.txt"
+                    stdout_file = io.StringIO()
+                    with redirect_stdout(stdout_file):
+                        rc_file = greenlight.main(
+                            [str(root), "--format", report_format, "--output", str(out_path)]
+                        )
+                    self.assertEqual(rc_file, rc_stdout)
+                    self.assertEqual(stdout_file.getvalue(), "")
+                    raw = out_path.read_bytes()
+                    self.assertNotIn(b"\r", raw)
+                    self.assertTrue(raw.endswith(b"\n"))
+                    self.assertFalse(raw.endswith(b"\n\n"))
+                    self.assertEqual(raw.decode("utf-8"), stdout.getvalue())
+
+    def test_output_keeps_strict_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: pytest\n",
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = greenlight.main([str(root), "--strict", "--output", str(root / "report.txt")])
+            self.assertEqual(rc, 1)
+            self.assertEqual(output.getvalue(), "")
+            self.assertTrue((root / "report.txt").is_file())
+
+    def test_output_existing_directory_returns_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_dir = root / "report-dir"
+            output_dir.mkdir()
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = greenlight.main([str(root), "--output", str(output_dir)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("error: cannot write report", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_output_under_a_file_returns_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plain.txt").write_text("x", encoding="utf-8")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                rc = greenlight.main([str(root), "-o", str(root / "plain.txt" / "report.json")])
+            self.assertEqual(rc, 2)
+            self.assertIn("error: cannot write report", stderr.getvalue())
+
     def test_repository_ignore_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

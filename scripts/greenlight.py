@@ -8,7 +8,7 @@ returns, estimated minutes saved per PR, Vitest isolate partition stats, and exa
 next commands.
 
 Usage:
-    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown} | --json] [--strict] [--top N]
+    python scripts/greenlight.py [path|owner/repo|https://github.com/owner/repo] [--format {text,json,sarif,markdown,github} | --json] [--output PATH] [--strict] [--top N]
     python scripts/greenlight.py [path|owner/repo] --with-history [--repo owner/name] [--limit 20]
     python scripts/greenlight.py [path|owner/repo] --history-json snapshot.json
 """
@@ -788,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workflow", help="Filter `--with-history` to a workflow filename.")
     parser.add_argument("--limit", type=int, default=20, help="Runs limit for `--with-history` (default: 20).")
     greenlight_config.add_ignore_options(parser)
+    parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
     args = parser.parse_args(argv)
 
     target = Path(args.path)
@@ -856,17 +857,28 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
     if args.format == "json":
-        print(json.dumps(data, indent=2))
+        report = json.dumps(data, indent=2)
     elif args.format == "sarif":
-        print(format_sarif(data))
+        report = format_sarif(data)
     elif args.format == "markdown":
-        print(format_markdown(data, top=max(1, args.top)))
+        report = format_markdown(data, top=max(1, args.top))
     elif args.format == "github":
-        annotations = format_github_annotations(data)
-        if annotations:
-            print(annotations)
+        report = format_github_annotations(data)
     else:
-        print(format_report(data, top=max(1, args.top)))
+        report = format_report(data, top=max(1, args.top))
+
+    if args.output is None:
+        if report or args.format != "github":
+            print(report)
+    else:
+        out_path = Path(args.output)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with out_path.open("w", encoding="utf-8", newline="\n") as output_file:
+                output_file.write(report.rstrip("\n") + "\n" if report or args.format != "github" else "")
+        except OSError as exc:
+            print(f"error: cannot write report to {args.output}: {exc}", file=sys.stderr)
+            return 2
 
     if args.fail_on is not None:
         severity_rank = {"low": 1, "medium": 2, "high": 3}

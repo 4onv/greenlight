@@ -817,6 +817,96 @@ jobs:
             self.assertNotIn(("vitest-healthy-heap", "matrix-missing-fail-fast-false"), pairs)
             self.assertNotIn(("non-test-matrix", "matrix-missing-fail-fast-false"), pairs)
 
+    def test_checkout_full_history_in_pr_rule(self) -> None:
+        ci_yaml = """\
+name: Checkout full history CI
+on: [push, pull_request]
+jobs:
+  full-history-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+  shallow-default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pytest -q
+  depth-one:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - run: pytest -q
+  git-diff-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: git diff --name-only HEAD~1
+      - run: pytest -q
+  turbo-affected-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: turbo run test --affected
+  verify-integrity-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: python scripts/verify_integrity.py
+      - run: pytest -q
+  frontend-build-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: npm run build
+"""
+        release_yaml = """\
+name: Release
+on:
+  push:
+    tags: ['v*']
+jobs:
+  release-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(ci_yaml, encoding="utf-8")
+            (wf_dir / "release.yml").write_text(release_yaml, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                audit_ci.main([str(root), "--json"])
+            data = json.loads(buf.getvalue())
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+            self.assertIn(("full-history-test", "checkout-full-history-in-pr"), pairs)
+            self.assertIn(("frontend-build-full", "checkout-full-history-in-pr"), pairs)
+            flagged = [f for f in data["findings"] if f["rule"] == "checkout-full-history-in-pr"]
+            self.assertTrue(all(f["severity"] == "low" for f in flagged))
+            for clean in (
+                "shallow-default",
+                "depth-one",
+                "git-diff-job",
+                "turbo-affected-job",
+                "verify-integrity-job",
+                "release-test",
+            ):
+                self.assertFalse(
+                    any(job == clean and rule == "checkout-full-history-in-pr" for job, rule in pairs),
+                    clean,
+                )
+
 
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:
@@ -2008,6 +2098,91 @@ jobs:
             self.assertNotIn((".github/workflows/nextjs_like.yml", "matrix-missing-fail-fast-false"), rules_by_file)
             self.assertNotIn((".github/workflows/nextjs_like.yml", "missing-paths-filter"), rules_by_file)
             self.assertIn((".github/workflows/legacy_uv.yml", "missing-uv-cache"), rules_by_file)
+
+    def test_bitbucket_pipelines_audits_steps_and_repo_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "bitbucket-pipelines.yml"
+            config.write_text(
+                """\
+pipelines:
+  default:
+    - parallel:
+        - step:
+            name: JS tests
+            caches: []
+            script:
+              - npm ci
+              - npm test || true
+        - step:
+            name: Go tests
+            script:
+              - |
+                go test -count=1 ./...
+                pytest; true
+        - step:
+            name: Cached build
+            caches: [node]
+            max-time: 10
+            script:
+              - npm run build
+        - step:
+            name: "pytest || true"
+            script:
+              - echo done
+              - pipe: vendor/example:1.0
+                variables:
+                  DESCRIPTION: "pytest || true"
+""",
+                encoding="utf-8",
+            )
+            data = audit_ci.audit_repo(root)
+            self.assertIn("bitbucket-pipelines.yml", data["workflows_scanned"])
+            findings = data["findings"]
+            self.assertEqual(
+                {(f["rule"], f["job"], f["severity"]) for f in findings},
+                {
+                    ("bitbucket-missing-cache", "JS tests", "medium"),
+                    ("bitbucket-missing-max-time", "JS tests", "low"),
+                    ("ci-masked-failure", "JS tests", "high"),
+                    ("bitbucket-missing-cache", "Go tests", "medium"),
+                    ("bitbucket-missing-max-time", "Go tests", "low"),
+                    ("ci-masked-failure", "Go tests", "high"),
+                    ("go-test-count-1", "Go tests", "high"),
+                },
+            )
+            self.assertEqual({f["file"] for f in findings}, {"bitbucket-pipelines.yml"})
+            self.assertTrue(all(f["line"] > 0 for f in findings))
+            self.assertIn("/bitbucket-pipelines.yml", greenlight._SPARSE_CHECKOUT_PATTERNS)
+            for rule in ("bitbucket-missing-cache", "bitbucket-missing-max-time"):
+                self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+    def test_bitbucket_pipelines_honors_local_and_global_limits(self) -> None:
+        clean = """\
+options:
+  max-time: 20
+pipelines:
+  default:
+    - step:
+        name: Node
+        caches:
+          - node
+        script:
+          - npm ci
+          - npm test
+    - step:
+        name: Build
+        max-time: 10
+        caches: [node]
+        script: ["npm run build"]
+    - step:
+        name: Go
+        caches:
+          - go
+        script:
+          - go test ./... # go test -count=1
+"""
+        self.assertEqual(audit_ci.audit_bitbucket_pipelines("bitbucket-pipelines.yml", clean), [])
 
     def test_merge_group_timeout_masked_failure_eol_dockerfile_and_gitlab(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4231,6 +4406,40 @@ class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
                 self.assertCountEqual(
                     [(f.rule, f.line) for f in findings if f.rule.startswith("dockerfile-apt-")],
                     [(rule, 2) for rule in expected],
+                )
+
+    def test_dockerfile_apk_and_pip_cache_layers(self) -> None:
+        apk_rule = "dockerfile-apk-without-no-cache"
+        pip_rule = "dockerfile-pip-without-no-cache-dir"
+        cases = [
+            ("FROM alpine:3.20\nRUN apk add curl", [(apk_rule, 2)]),
+            ("FROM alpine:3.20\nRUN apk add --no-cache curl", []),
+            ("FROM alpine:3.20\nRUN apk add curl && rm -rf /var/cache/apk/*", []),
+            ("FROM alpine:3.20\nRUN --mount=type=cache,target=/var/cache/apk apk add curl", []),
+            ("FROM alpine:3.20\nRUN echo ok # apk add curl", []),
+            ("FROM python:3.12-slim\nRUN pip install -r requirements.txt", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip3 install requests", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip install --no-cache-dir requests", []),
+            (
+                "FROM python:3.12-slim\nRUN --mount=type=cache,target=/root/.cache/pip pip install requests",
+                [],
+            ),
+            ("FROM python:3.12-slim\nENV PIP_NO_CACHE_DIR=1\nRUN pip install requests", []),
+            (
+                "FROM python:3.12-slim AS builder\n"
+                "ENV PIP_NO_CACHE_DIR=1\n"
+                "RUN pip install requests\n"
+                "FROM python:3.12-slim AS runtime\n"
+                "RUN pip install flask",
+                [(pip_rule, 5)],
+            ),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                findings = audit_ci.audit_dockerfile("Dockerfile", content, has_dockerignore=True)
+                self.assertCountEqual(
+                    [(f.rule, f.line) for f in findings if f.rule in {apk_rule, pip_rule}],
+                    expected,
                 )
 
     def test_dockerfile_missing_cache_mount_recommends_per_service_id(self) -> None:

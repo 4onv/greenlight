@@ -4235,6 +4235,40 @@ class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
                     [(rule, 2) for rule in expected],
                 )
 
+    def test_dockerfile_apk_and_pip_cache_layers(self) -> None:
+        apk_rule = "dockerfile-apk-without-no-cache"
+        pip_rule = "dockerfile-pip-without-no-cache-dir"
+        cases = [
+            ("FROM alpine:3.20\nRUN apk add curl", [(apk_rule, 2)]),
+            ("FROM alpine:3.20\nRUN apk add --no-cache curl", []),
+            ("FROM alpine:3.20\nRUN apk add curl && rm -rf /var/cache/apk/*", []),
+            ("FROM alpine:3.20\nRUN --mount=type=cache,target=/var/cache/apk apk add curl", []),
+            ("FROM alpine:3.20\nRUN echo ok # apk add curl", []),
+            ("FROM python:3.12-slim\nRUN pip install -r requirements.txt", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip3 install requests", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip install --no-cache-dir requests", []),
+            (
+                "FROM python:3.12-slim\nRUN --mount=type=cache,target=/root/.cache/pip pip install requests",
+                [],
+            ),
+            ("FROM python:3.12-slim\nENV PIP_NO_CACHE_DIR=1\nRUN pip install requests", []),
+            (
+                "FROM python:3.12-slim AS builder\n"
+                "ENV PIP_NO_CACHE_DIR=1\n"
+                "RUN pip install requests\n"
+                "FROM python:3.12-slim AS runtime\n"
+                "RUN pip install flask",
+                [(pip_rule, 5)],
+            ),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                findings = audit_ci.audit_dockerfile("Dockerfile", content, has_dockerignore=True)
+                self.assertCountEqual(
+                    [(f.rule, f.line) for f in findings if f.rule in {apk_rule, pip_rule}],
+                    expected,
+                )
+
     def test_dockerfile_missing_cache_mount_recommends_per_service_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

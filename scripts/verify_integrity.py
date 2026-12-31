@@ -231,9 +231,13 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
 
 
 def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
-    cleaned = audit_tests._strip_c_style_comments(
-        text, blank_strings=lang in {"cs", "cpp", "php"}, cpp=lang == "cpp", php=lang == "php"
-    )
+    if lang == "elixir":
+        cleaned = audit_tests._elixir_code(text)
+    else:
+        cleaned = audit_tests._strip_c_style_comments(
+            text, blank_strings=lang in {"cs", "cpp", "php", "dart", "rb"},
+            cpp=lang == "cpp", php=lang == "php", dart=lang == "dart", ruby=lang == "rb",
+        )
     assert_re = guardrail_hook.ASSERTION_PATTERNS[lang]
     strict_re = guardrail_hook.STRICT_ASSERTION_PATTERNS[lang]
     test_re = guardrail_hook.TEST_DEF_PATTERNS[lang]
@@ -245,14 +249,21 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     early_returns = 0
     # Skip attributes and GoogleTest macros can span several lines.
     skips = 0
-    if lang == "cs":
+    if lang == "elixir":
+        skips = len(audit_tests.EXUNIT_SKIP_RE.findall(cleaned))
+    elif lang == "cs":
         skips = len(audit_tests.CSHARP_SKIP_RE.findall(cleaned))
     elif lang == "cpp":
         skips = len(audit_tests.CPP_SKIP_RE.findall(cleaned))
+    elif lang == "dart":
+        skips = len(audit_tests.dart_skip_offsets(cleaned))
     only = 0
     if lang == "php":
         skips = len(audit_tests.PHP_SKIP_RE.findall(cleaned))
         only = len(audit_tests.PHP_ONLY_RE.findall(cleaned))
+    if lang == "rb":
+        skips = len(audit_tests.RUBY_SKIP_RE.findall(cleaned))
+        only = len(audit_tests.RUBY_ONLY_RE.findall(cleaned))
 
     focus_names = audit_tests.js_focus_names(cleaned, precleaned=True) if lang == "js" else frozenset()
 

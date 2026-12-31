@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, and PHP using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, PHP, Dart, Elixir, and Ruby using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -69,6 +69,7 @@ PY_TEST_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py|conftest\.py)$")
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 PHP_TEST_RE = re.compile(r"^.+Test\.php$")
+RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
 
 REGISTRY_IDENT_RE = re.compile(
     r"(?:registr(?:y|ies)|tools?|actions?|apps?|tables?|columns?|components?|routes?|endpoints?)",
@@ -157,6 +158,13 @@ PHP_ONLY_RE = re.compile(r"->only\s*\(")
 PHP_SLEEP_RE = re.compile(r"(?<![\w$>:-])\\?(?:sleep|usleep)\s*\(")
 PHP_HEREDOC_RE = re.compile(r"<<<[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n")
 
+# RSpec xit/xdescribe/xcontext and skip/pending; fit/fdescribe/fcontext and
+# `focus: true` metadata are focus filters, counted separately like JS .only.
+RUBY_SKIP_RE = re.compile(r"\b(?:xit|xdescribe|xcontext)\b|(?<![\w.])(?:skip|pending)(?=\s|\(|$)", re.M)
+RUBY_ONLY_RE = re.compile(r"\b(?:fit|fdescribe|fcontext)\b|\bfocus:\s*true\b")
+# Kernel.sleep and bare sleep, with or without parentheses: not obj.sleep.
+RUBY_SLEEP_RE = re.compile(r"(?<![\w.])(?:Kernel\.)?sleep\s*\(|(?<![\w.])sleep\s+\d")
+
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
     r"\b(?:time\.sleep|asyncio\.sleep|wait_for_timeout)\s*\("
@@ -183,7 +191,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -197,8 +205,14 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "csharp"
     if name.endswith(CPP_TEST_SUFFIXES):
         return "cpp"
+    if name.endswith("_test.dart"):
+        return "dart"
+    if name.endswith("_test.exs"):
+        return "elixir"
     if PHP_TEST_RE.match(name):
         return "php"
+    if RUBY_TEST_RE.match(name):
+        return "ruby"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -219,14 +233,15 @@ def _safe_read(path: Path) -> str:
 
 
 def _strip_c_style_comments(
-    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False
+    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, dart: bool = False, ruby: bool = False
 ) -> str:
     """Replace // and /* */ comments with spaces while preserving newlines and string literals.
 
     With ``blank_strings``, the contents of string literals become spaces too (the quotes and
     every line break stay), so a pattern can no longer match inside a string or a test name.
     With ``php``, ``#`` comments (but not ``#[Attribute]``), multi-line quoted strings, and
-    heredoc/nowdoc bodies are handled the PHP way.
+    heredoc/nowdoc bodies are handled the PHP way. With ``ruby``, ``#`` comments and
+    ``=begin``/``=end`` blocks are stripped and ``//`` is not a comment.
     """
     out: list[str] = []
     n = len(text)
@@ -249,12 +264,33 @@ def _strip_c_style_comments(
             if ch == in_str:
                 out.append(ch)
                 in_str = None
-            elif ch == "\n" and in_str != "`" and not php:
+            elif ch == "\n" and in_str != "`" and not php and not ruby:
                 out.append(ch)
                 in_str = None
             else:
                 out.append(keep(ch))
             i += 1
+            continue
+
+        if dart and (ch in "'\"" or (ch == "r" and nxt in {"'", '"'})):
+            # Dart raw strings ignore backslash escapes. Triple quotes span lines.
+            raw = ch == "r"
+            if raw:
+                out.append(ch)
+                i += 1
+            quote = text[i]
+            delimiter = quote * 3 if text.startswith(quote * 3, i) else quote
+            out.append(delimiter)
+            i += len(delimiter)
+            while i < n and not text.startswith(delimiter, i):
+                if not raw and text[i] == "\\" and i + 1 < n:
+                    out.append(keep(text[i]))
+                    i += 1
+                out.append(keep(text[i]))
+                i += 1
+            if i < n:
+                out.append(delimiter)
+                i += len(delimiter)
             continue
 
         if cpp and ch == "'" and i and text[i - 1].isdigit() and nxt.isdigit():
@@ -293,7 +329,14 @@ def _strip_c_style_comments(
             i += 1
             continue
 
-        if php and ch == "#" and nxt != "[":
+        if ruby and (i == 0 or text[i - 1] == "\n") and text.startswith("=begin", i):
+            end_match = re.search(r"(?m)^=end\b[^\n]*(?:\n|$)", text[i:])
+            end = i + end_match.end() if end_match else n
+            out.extend("\n" if c in _LINE_BREAKS else " " for c in text[i:end])
+            i = end
+            continue
+
+        if (php and ch == "#" and nxt != "[") or (ruby and ch == "#"):
             out.append(" ")
             i += 1
             while i < n and text[i] != "\n":
@@ -301,7 +344,7 @@ def _strip_c_style_comments(
                 i += 1
             continue
 
-        if ch == "/" and nxt == "/":
+        if not ruby and ch == "/" and nxt == "/":
             out.append("  ")
             i += 2
             while i < n and text[i] != "\n":
@@ -309,14 +352,21 @@ def _strip_c_style_comments(
                 i += 1
             continue
 
-        if ch == "/" and nxt == "*":
+        if not ruby and ch == "/" and nxt == "*":
             out.append("  ")
+            depth = 1
             i += 2
-            while i < n:
+            while i < n and depth:
+                if dart and text.startswith("/*", i):
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                    continue
                 if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
                     out.append("  ")
                     i += 2
-                    break
+                    depth -= 1
+                    continue
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
             continue
@@ -1041,6 +1091,77 @@ def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+DART_SLEEP_RE = re.compile(r"\bFuture\s*(?:<[^>]*>\s*)?\.\s*delayed\s*\(")
+_DART_CALL_TOKEN = re.compile(
+    r"\b(?:testWidgets|test|group)\s*\(|[(){}\[\]]|\bskip\s*:\s*(?:true\b|r?['\"])"
+)
+
+
+def dart_skip_offsets(cleaned: str) -> list[int]:
+    """Only count skip arguments directly inside a test or group call."""
+    calls: list[bool] = []
+    offsets = []
+    for token in _DART_CALL_TOKEN.finditer(cleaned):
+        value = token[0]
+        if value in ")}]":
+            if calls:
+                calls.pop()
+        elif value.startswith("skip"):
+            if calls and calls[-1]:
+                offsets.append(token.start())
+        else:
+            calls.append(value.endswith("(") and value != "(")
+    return offsets
+
+
+def _audit_dart_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, dart=True)
+    findings = []
+    for offset in dart_skip_offsets(cleaned):
+        findings.append(Finding(
+            "skipped-test", "info", rel_path, cleaned.count("\n", 0, offset) + 1,
+            "Skipped Dart test or group.", "Check the skip reason and restore coverage when possible.",
+        ))
+    for match in DART_SLEEP_RE.finditer(cleaned):
+        findings.append(Finding(
+            "fixed-sleep", "high", rel_path, cleaned.count("\n", 0, match.start()) + 1,
+            "Fixed wait in a Dart test (`Future.delayed`).",
+            "Wait for a condition or advance the test clock instead of sleeping.",
+        ))
+    return findings
+
+
+EXUNIT_SKIP_RE = re.compile(r"@(?:module)?tag\s+(?::skip\b|skip\s*:)")
+EXUNIT_SLEEP_RE = re.compile(r"(?:\bProcess|:timer)\.sleep\s*\(")
+
+
+def _elixir_code(text: str) -> str:
+    # Keep the quotes around test names and preserve line numbers.
+    return re.sub(
+        r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#.*""",
+        lambda m: "" if m[0].startswith("#") else m[0][0] * 2,
+        text,
+    )
+
+
+def _audit_elixir_file(rel_path: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    for line, code in enumerate(_elixir_code(text).splitlines(), 1):
+        for match in EXUNIT_SLEEP_RE.finditer(code):
+            findings.append(Finding(
+                "fixed-sleep", "high", rel_path, line,
+                f"Fixed wait in an ExUnit test (`{match.group()}`).",
+                "Wait for a message with `assert_receive` or poll for the expected condition.",
+            ))
+        if EXUNIT_SKIP_RE.search(code):
+            findings.append(Finding(
+                "skipped-test", "info", rel_path, line,
+                "ExUnit skip tag disables a test or module.",
+                "Check why the test is skipped and restore coverage when possible.",
+            ))
+    return findings
+
+
 def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
     findings: list[Finding] = []
@@ -1059,6 +1180,35 @@ def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
             PHP_ONLY_RE, "focused-test", "info",
             "Focused Pest test (`->only()`) skips sibling tests in the file.",
             "Remove `->only()` so the full test suite runs in CI.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
+def _audit_ruby_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, ruby=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            RUBY_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed wait in a Ruby test (`sleep`).",
+            "Wait for a condition or inject a controllable clock instead of sleeping.",
+        ),
+        (
+            RUBY_SKIP_RE, "skipped-test", "info",
+            "Skipped or pending Ruby test (`xit`/`xdescribe`/`xcontext`/`skip`/`pending`).",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+        (
+            RUBY_ONLY_RE, "focused-test", "info",
+            "Focused RSpec example (`fit`/`fdescribe`/`fcontext`/`focus: true`) skips sibling tests in the file.",
+            "Remove the focus filter so the full test suite runs in CI.",
         ),
     )
     for pattern, rule, severity, message, fix in rules:
@@ -1137,7 +1287,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1168,8 +1318,14 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_c_family_file(rel, text, stack))
         elif stack == "rust":
             findings.extend(_audit_rust_file(rel, text))
+        elif stack == "dart":
+            findings.extend(_audit_dart_file(rel, text))
+        elif stack == "elixir":
+            findings.extend(_audit_elixir_file(rel, text))
         elif stack == "php":
             findings.extend(_audit_php_file(rel, text))
+        elif stack == "ruby":
+            findings.extend(_audit_ruby_file(rel, text))
 
     severity_rank = {"high": 0, "medium": 1, "info": 2}
     if ignore_rules:

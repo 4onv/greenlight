@@ -174,6 +174,7 @@ def detect_repo(root: Path) -> dict[str, Any]:
     runner_evidence: dict[str, list[str]] = {}
     ci_workflows: list[str] = []
     gitlab_ci_files: list[str] = []
+    circleci_files: list[str] = []
     dockerfiles: list[str] = []
 
     def add_db(kind: str, rel_path: str) -> None:
@@ -202,6 +203,15 @@ def detect_repo(root: Path) -> dict[str, Any]:
             gitlab_ci_files.append(rel_gl)
             ci_workflows.append(rel_gl)
             workflow_texts.append((rel_gl, _safe_read(gl_path)))
+
+    # Scan CircleCI explicitly
+    for cc_name in ("config.yml", "config.yaml"):
+        cc_path = root / ".circleci" / cc_name
+        if cc_path.is_file():
+            rel_cc = _rel(root, cc_path)
+            circleci_files.append(rel_cc)
+            ci_workflows.append(rel_cc)
+            workflow_texts.append((rel_cc, _safe_read(cc_path)))
 
     # Check .config/nextest.toml explicitly
     nextest_cfg = root / ".config" / "nextest.toml"
@@ -336,6 +346,7 @@ def detect_repo(root: Path) -> dict[str, Any]:
         "runners": dict(sorted(runner_evidence.items())),
         "ci_workflows": ci_workflows,
         "gitlab_ci": gitlab_ci_files,
+        "circleci": circleci_files,
         "dockerfiles": dockerfiles,
         "references_to_load": references,
         "baseline_commands": baseline_commands,

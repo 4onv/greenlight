@@ -2,12 +2,12 @@
 """Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
-  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust):
+  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
        `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
        `raise unittest.SkipTest`, `test.skip`, `it.skip`, `describe.skip`, `test.fixme`, `xit`, `xdescribe`,
-       `t.Skip*`, `@Disabled`, `@Ignore`, `#[ignore]`)
+       `t.Skip*`, `@Disabled`, `@Ignore`, `#[ignore]`, `markTestSkipped`, `->skip()`)
      - Focus filters (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`)
      - Deleted assertions OR weakened comparisons (`assert x == 42` -> `assert x`, `.toBe(42)` -> `.toBeTruthy()`)
      - Modified inline snapshots (`toMatchInlineSnapshot`, `toThrowErrorMatchingInlineSnapshot`)
@@ -53,7 +53,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS, C# or C++ test edit."""
+    """Load shared test helpers on the first JS/TS, C#, C++ or PHP test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -72,6 +72,7 @@ JS_TS_TEST_RE = re.compile(
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 RUST_TEST_NAME_RE = re.compile(r"^.+_test\.rs$")
+PHP_TEST_RE = re.compile(r"^.+Test\.php$")
 
 RUNNER_CONFIG_RE = re.compile(
     r"^(?:playwright\.config\..+|vitest\.config\..+|jest\.config\..+|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|nextest\.toml)$",
@@ -122,6 +123,7 @@ def classify_file(file_path: str) -> str | None:
         or name.endswith(("Test.cs", "Tests.cs"))
         or (name.endswith((".cc", ".cpp")) and name.endswith(_audit_tests().CPP_TEST_SUFFIXES))
         or RUST_TEST_NAME_RE.match(name)
+        or PHP_TEST_RE.match(name)
     ):
         return "test"
     if path.suffix == ".rs" and "tests" in path.parts[:-1]:
@@ -130,7 +132,10 @@ def classify_file(file_path: str) -> str | None:
     if (
         ("/.github/workflows/" in low_norm or low_norm.startswith(".github/workflows/"))
         and path.suffix.lower() in {".yml", ".yaml"}
-    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"}:
+    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"} or (
+        ("/.circleci/" in low_norm or low_norm.startswith(".circleci/"))
+        and low_name in {"config.yml", "config.yaml"}
+    ):
         return "workflow"
 
     if RUNNER_CONFIG_RE.match(name):
@@ -194,6 +199,14 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("@Disabled", re.compile(r"@Disabled\b")),
     ("@Ignore", re.compile(r"@Ignore\b")),
     ("#[ignore]", re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")),
+    # PHPUnit / Pest skips, focus, and fixed sleeps
+    ("markTestSkipped(", re.compile(r"(?:->|::)markTestSkipped\s*\(")),
+    ("markTestIncomplete(", re.compile(r"(?:->|::)markTestIncomplete\s*\(")),
+    ("->skip(", re.compile(r"->skip\s*\(")),
+    ("->todo(", re.compile(r"->todo\s*\(")),
+    ("->only(", re.compile(r"->only\s*\(")),
+    ("sleep(", re.compile(r"(?<![\w$>:-])\\?sleep\s*\(")),
+    ("usleep(", re.compile(r"(?<![\w$>:-])\\?usleep\s*\(")),
     # Vacuous assertions & early bare return in tests
     ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
     ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
@@ -267,6 +280,9 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "rs": re.compile(
         r"(?:\bassert(?:_eq|_ne)?!\s*\(|\bdebug_assert(?:_eq|_ne)?!\s*\()",
     ),
+    "php": re.compile(
+        r"(?:(?:->|::)assert[A-Z]\w*\s*\(|(?:->|::)expectException\w*\s*\(|\bexpect\s*\()",
+    ),
 }
 
 STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -292,6 +308,12 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "rs": re.compile(
         r"(?:\b(?:assert_eq|assert_ne|debug_assert_eq|debug_assert_ne)!\s*\(|\bassert!\s*\([^\n]*(?:==|!=|<=|>=|<|>))",
     ),
+    "php": re.compile(
+        r"(?:(?:->|::)assert(?:Same|NotSame|Equals|NotEquals|EqualsCanonicalizing|EqualsWithDelta"
+        r"|Count|Contains|ContainsOnly|StringContainsString|StringStartsWith|StringEndsWith"
+        r"|MatchesRegularExpression|FileEquals|JsonStringEqualsJsonString)\s*\("
+        r"|->(?:toBe|toEqual|toBeTrue|toBeFalse|toHaveCount|toContain|toMatch|toStartWith|toEndWith)\s*\()",
+    ),
 }
 
 TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -302,6 +324,15 @@ TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
     "cpp": re.compile(r"\b(?:TEST(?:_F|_P)?|TYPED_TEST)\s*\("),
     "cs": re.compile(r"\[(?:[^\[\]]*,)?\s*(?:\w+\.)*(?:Fact|Theory|Test|TestMethod)(?:Attribute)?\b"),
     "rs": re.compile(r"^\s*#\[(?:tokio::|async_std::)?test\b"),
+    # PHPUnit methods/attributes and Pest test()/it() definitions. A #[Test]
+    # attribute and its method are two lines for one test, so the method only
+    # counts when its name starts with test (the PHPUnit convention); attribute
+    # tests with other names count via the attribute line.
+    "php": re.compile(
+        r"(?:^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+test\w*\s*\("
+        r"|#\[\s*(?:\\?\w+\\)*Test\b"
+        r"|^\s*(?:test|it)\s*\()"
+    ),
 }
 
 
@@ -319,6 +350,8 @@ def _lang_for_test_file(file_path: str) -> str:
         return "cpp"
     if low.endswith(".rs"):
         return "rs"
+    if low.endswith(".php"):
+        return "php"
     return "js"
 
 
@@ -1127,11 +1160,14 @@ def _analyze_file_edits(
         old_tests = new_tests = 0
         has_old_context = False
         js = _audit_tests() if lang == "js" else None
-        c_family = _audit_tests() if lang in {"cs", "cpp"} else None
+        c_family = _audit_tests() if lang in {"cs", "cpp", "php"} else None
         if c_family is not None:
             if lang == "cpp":
                 skip_re, sleep_re = c_family.CPP_SKIP_RE, c_family.CPP_SLEEP_RE
                 skip_label = "GoogleTest skip or disabled test"
+            elif lang == "php":
+                skip_re, sleep_re = c_family.PHP_SKIP_RE, c_family.PHP_SLEEP_RE
+                skip_label = "PHP test skip or incomplete"
             else:
                 skip_re, sleep_re = c_family.CSHARP_SKIP_RE, c_family.CSHARP_SLEEP_RE
                 skip_label = "C# test skip or ignore"
@@ -1149,8 +1185,12 @@ def _analyze_file_edits(
                 if any(js.JS_CYPRESS_WAIT_RE.search(line) for line in _added_lines(old_code, new_code)):
                     add_hit("cy.wait(")
             if c_family is not None:
-                old_s = c_family._strip_c_style_comments(old_s, blank_strings=True, cpp=lang == "cpp")
-                new_s = c_family._strip_c_style_comments(new_s, blank_strings=True, cpp=lang == "cpp")
+                old_s = c_family._strip_c_style_comments(
+                    old_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+                )
+                new_s = c_family._strip_c_style_comments(
+                    new_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+                )
                 # Compare whole snippets so wrapped attributes and macros keep their context.
                 if Counter(skip_re.findall(new_s)) - Counter(skip_re.findall(old_s)):
                     add_hit(skip_label)

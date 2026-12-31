@@ -466,6 +466,8 @@ def run_audit(
     target: Path,
     *,
     ignore_rules: set[str] | None = None,
+    include_files: set[str] | None = None,
+    changed_since: str | None = None,
     with_history: bool = False,
     history_json: Path | None = None,
     repo: str | None = None,
@@ -477,8 +479,8 @@ def run_audit(
     root = target.resolve()
 
     stack_data = detect_stack.detect_repo(root)
-    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules)
-    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules)
+    ci_data = audit_ci.audit_repo(root, ignore_rules=ignore_rules, include_files=include_files)
+    test_data = audit_tests.audit_tests(root, ignore_rules=ignore_rules, include_files=include_files)
 
     history_data: dict[str, Any] | None = None
     history_error: str | None = None
@@ -521,6 +523,8 @@ def run_audit(
         "ci": ci_data,
         "tests": test_data,
     }
+    if changed_since is not None:
+        result["changed_since"] = changed_since
     if history_data is not None:
         result["ci_history"] = history_data
     if history_error is not None:
@@ -533,6 +537,7 @@ def format_summary(data: dict[str, Any]) -> str:
     return (
         f"Greenlight Audit | Grade {sc['grade']} ({sc['score']}/100) | "
         f"CI {sc['ci_findings']} | Tests {sc['test_findings']} | {data['elapsed_ms']}ms"
+        + (f" | Changed since: {data['changed_since']}" if "changed_since" in data else "")
     )
 
 
@@ -547,6 +552,8 @@ def format_report(data: dict[str, Any], *, top: int = 10) -> str:
         f"Greenlight Audit | Grade {sc['grade']} ({sc['score']}/100 | CI {sc['ci_score']}, Tests {sc['test_score']}) | {data['elapsed_ms']}ms"
     )
     lines.append(f"Target: {data['root']}")
+    if "changed_since" in data:
+        lines.append(f"Changed since: {data['changed_since']}")
     lines.append("")
 
     detected_stacks = ", ".join(stack["stacks"].keys()) or "none"
@@ -678,6 +685,8 @@ def format_markdown(data: dict[str, Any], *, top: int = 10) -> str:
         "",
         f"CI findings: {sc['ci_findings']} · Test findings: {sc['test_findings']}",
     ]
+    if "changed_since" in data:
+        lines.extend(["", f"Changed since: {cell(data['changed_since'])}"])
     if not sc["ci_findings"] and not sc["test_findings"]:
         lines.extend(["", "No CI or test findings."])
 
@@ -839,6 +848,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workflow", help="Filter `--with-history` to a workflow filename.")
     parser.add_argument("--limit", type=int, default=20, help="Runs limit for `--with-history` (default: 20).")
     greenlight_config.add_ignore_options(parser)
+    greenlight_config.add_changed_since_option(parser)
     parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
     args = parser.parse_args(argv)
     if args.list_rules:
@@ -870,6 +880,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: cannot write report to {args.output}: {exc}", file=sys.stderr)
                 return 2
         return 0
+    if args.changed_since is not None and (args.with_history or args.history_json):
+        print("error: --changed-since cannot be combined with repository-wide CI history", file=sys.stderr)
+        return 2
     if args.min_score is not None and not 0 <= args.min_score <= 100:
         print("error: --min-score must be in the range 0..100", file=sys.stderr)
         return 2
@@ -882,6 +895,9 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         is_local_dir = False
 
+    if args.changed_since is not None and not is_local_dir:
+        print("error: --changed-since requires a local Git repository directory", file=sys.stderr)
+        return 2
     if is_local_dir:
         if hist_path is not None and not hist_path.is_file():
             print(f"error: history snapshot file not found: {hist_path}", file=sys.stderr)
@@ -890,9 +906,17 @@ def main(argv: list[str] | None = None) -> int:
         ignored = greenlight_config.ignore_rules(target, args)
         if ignored is None:
             return 2
+        try:
+            include_files = (greenlight_config.changed_files(target, args.changed_since)
+                             if args.changed_since is not None else None)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         data = run_audit(
             target,
             ignore_rules=ignored,
+            include_files=include_files,
+            changed_since=args.changed_since,
             with_history=args.with_history,
             history_json=hist_path,
             repo=args.repo,

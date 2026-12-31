@@ -236,6 +236,27 @@ first, then returns one complete plan before any edit.
 | `/greenlight:ci` | Runs `audit_ci.py`, `detect_stack.py`, and `ci_history.py` over GitHub Actions / GitLab CI / Bitbucket Pipelines / Dockerfiles, maps the real critical path, and returns one plan ranked by minutes saved per PR. |
 | `/greenlight:brittle` | Runs `audit_tests.py` and sorts brittle tests into `KEEP_STRICT` and `SAFE_TO_RELAX`. Never touches a security, RLS, ACL or schema invariant. |
 
+### Audit changes only
+
+Use `--changed-since <git-ref>` on a local Git repository root to scope the
+static audit, scorecard and failure checks to changed files. For example:
+
+```sh
+greenlight-ci . --changed-since origin/main --strict
+greenlight-audit-ci . --changed-since HEAD --json
+greenlight-audit-tests . --changed-since HEAD --strict
+```
+
+The scope includes committed changes relative to the ref, staged and unstaged
+changes, and non-ignored untracked files, even when changes cancel across Git
+layers. Findings describe the current working tree, not the index. Changes to locally referenced
+composite actions, reusable workflows and GitLab includes also re-audit their
+callers. Repository-level context is still loaded. Deleted files are not
+scanned, but deleted local dependency paths can affect callers. Use a full
+audit without the flag to see findings in untouched files.
+This mode requires an available local Git commit and no unresolved merge conflicts;
+it cannot be combined with remote-repository scans or repository-wide CI history.
+
 ### Scripts
 
 Python standard library only. Windows, macOS and Linux. Run everything in one command, or run each check on its own.

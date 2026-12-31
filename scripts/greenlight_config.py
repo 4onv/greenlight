@@ -57,3 +57,59 @@ def ignore_rules(root: Path, args: argparse.Namespace) -> set[str] | None:
             print(f"error: {exc}", file=sys.stderr)
             return None
     return rules
+
+
+def add_changed_since_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--changed-since", metavar="REF",
+        help="Only audit files changed since a local Git commit, including uncommitted changes.",
+    )
+
+
+def changed_files(target: Path, ref: str) -> set[str]:
+    """Return repository-relative paths touched since REF, including deletions.
+
+    Deleted paths are retained for dependency matching but are never scanned.
+    """
+    import os
+    import subprocess
+
+    if not ref or ref.startswith("-"):
+        raise ValueError("invalid Git ref for --changed-since")
+    root = target.resolve()
+    if not root.is_dir():
+        raise ValueError("--changed-since requires a local Git repository directory")
+
+    def git(*args: str) -> bytes:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(root), *args],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+        except OSError as exc:
+            raise ValueError(f"cannot run Git: {exc}") from exc
+        if result.returncode:
+            message = os.fsdecode(result.stderr).strip()
+            raise ValueError(f"Git {args[0]} failed: {message}")
+        return result.stdout
+
+    top = Path(os.fsdecode(git("rev-parse", "--show-toplevel")).rstrip("\n"))
+    if root != top.resolve():
+        raise ValueError("--changed-since requires the Git repository root")
+    commit = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode("ascii").strip()
+    if git("ls-files", "--unmerged", "-z", "--"):
+        raise ValueError("--changed-since requires a Git index without unresolved merge conflicts")
+
+    # Compare commits, index and worktree so changes that cancel out across these
+    # layers are still in scope. Disable rename detection so dependency matching
+    # sees both sides of a rename. Findings always reflect the current worktree.
+    diff_args = ("--name-only", "-z", "--no-renames", "--no-ext-diff", "--diff-filter=ACDMRT")
+    committed = git("diff", *diff_args, commit, "HEAD", "--")
+    staged = git("diff", "--cached", *diff_args, "HEAD", "--")
+    unstaged = git("diff", *diff_args, "--")
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z", "--")
+    return {
+        os.fsdecode(path)
+        for path in (committed + staged + unstaged + untracked).split(b"\0")
+        if path
+    }

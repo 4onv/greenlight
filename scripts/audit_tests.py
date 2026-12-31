@@ -1282,11 +1282,11 @@ def _audit_swift_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
-def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
+def _collect_test_files(target: Path, include_files: set[str] | None = None) -> tuple[Path, list[tuple[Path, str]]]:
     if target.is_file():
         root = target.parent.resolve()
         stack = classify_test_file(target.resolve(), root)
-        if stack is None:
+        if stack is None or (include_files is not None and target.name not in include_files):
             return root, []
         return root, [(target.resolve(), stack)]
 
@@ -1297,6 +1297,8 @@ def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
         current = Path(dirpath)
         for fname in sorted(filenames):
             fpath = current / fname
+            if include_files is not None and fpath.relative_to(root).as_posix() not in include_files:
+                continue
             stack = classify_test_file(fpath, root)
             if stack is not None:
                 collected.append((fpath, stack))
@@ -1344,9 +1346,10 @@ def detect_vitest_browser_mode(root: Path) -> bool:
     return False
 
 
-def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[str, Any]:
+def audit_tests(target: Path, *, ignore_rules: set[str] | None = None,
+                include_files: set[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
-    root, test_files = _collect_test_files(target)
+    root, test_files = _collect_test_files(target, include_files)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
     scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0, "scala": 0, "swift": 0}
@@ -1439,6 +1442,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight Test Suite Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "changed_since" in data:
+        lines.append(f"Changed since: {data['changed_since']}")
 
     total_files = data["files_scanned"]
     if total_files == 0:
@@ -1534,6 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any high-severity findings are reported.",
     )
     greenlight_config.add_ignore_options(parser)
+    greenlight_config.add_changed_since_option(parser)
     args = parser.parse_args(argv)
     if args.list_rules:
         rows = [
@@ -1555,7 +1561,15 @@ def main(argv: list[str] | None = None) -> int:
     ignored = greenlight_config.ignore_rules(target, args)
     if ignored is None:
         return 2
-    data = audit_tests(target, ignore_rules=ignored)
+    try:
+        include_files = (greenlight_config.changed_files(target, args.changed_since)
+                         if args.changed_since is not None else None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    data = audit_tests(target, ignore_rules=ignored, include_files=include_files)
+    if args.changed_since is not None:
+        data["changed_since"] = args.changed_since
     if args.json:
         print(json.dumps(data, indent=2))
     else:

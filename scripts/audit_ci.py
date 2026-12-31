@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import json
 import os
@@ -26,6 +27,7 @@ import shlex
 import sys
 import time
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -2145,6 +2147,8 @@ def audit_gitlab_ci(
     text: str,
     *,
     repo_root: Path | None = None,
+    include_patterns: set[str] | None = None,
+    include_paths: set[str] | None = None,
 ) -> tuple[list[Finding], list[str], int]:
     """Audit `.gitlab-ci.yml` recursively following local `include:` and `extends:` templates.
 
@@ -2162,6 +2166,18 @@ def audit_gitlab_ci(
     templates: dict[str, dict[str, Any]] = {}
     jobs: dict[str, dict[str, Any]] = {}
     all_texts: list[str] = []
+
+    def _record_include(path: Path) -> None:
+        if repo_root is None or include_paths is None:
+            return
+        # Record the lexical path (and ancestors, which may be symlinks)
+        # independently of the resolved path used for safe, in-repo reads.
+        try:
+            relative = Path(os.path.abspath(path)).relative_to(repo_root)
+        except ValueError:
+            return
+        include_paths.add(relative.as_posix())
+        include_paths.update(parent.as_posix() for parent in relative.parents if parent != Path("."))
 
     def _load_file(cur_rel: str, cur_text: str) -> None:
         nonlocal default_interruptible, default_timeout, global_cache, opaque_includes
@@ -2230,17 +2246,30 @@ def audit_gitlab_ci(
         if repo_root is not None:
             for inc in local_inc_paths:
                 rel_inc = inc.lstrip("/")
+                if include_patterns is not None:
+                    include_patterns.add(rel_inc)
                 if any(ch in rel_inc for ch in ("*", "?", "[")):
+                    # Record even the literal directory prefix of a glob: it
+                    # can be a renamed or deleted directory symlink.
+                    prefix = Path(repo_root)
+                    for part in Path(rel_inc).parts:
+                        if any(ch in part for ch in ("*", "?", "[")):
+                            break
+                        prefix /= part
+                    if prefix != repo_root:
+                        _record_include(prefix)
                     matches = sorted(glob.glob(str(repo_root / rel_inc), recursive=True))
                     for mp in matches:
                         p = Path(mp)
                         if p.is_file():
+                            _record_include(p)
                             try:
                                 r = p.resolve().relative_to(repo_root.resolve()).as_posix()
                             except ValueError:
                                 continue
                             _load_file(r, p.read_text(encoding="utf-8", errors="ignore"))
                 else:
+                    _record_include(repo_root / rel_inc)
                     p = (repo_root / rel_inc).resolve()
                     if p.is_file() and p.is_relative_to(repo_root.resolve()):
                         r = p.relative_to(repo_root.resolve()).as_posix()
@@ -3013,7 +3042,58 @@ def _discover_dockerfiles(root: Path) -> list[Path]:
 # Repository Audit Entrypoint
 # ---------------------------------------------------------------------------
 
-def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str, Any]:
+def _matches_local_include(path: str, pattern: str) -> bool:
+    # Match repository-relative GitLab globs. Unlike fnmatch over the full
+    # path, a single '*' never traverses directories, while '**' can.
+    parts = path.split("/")
+    patterns = [part for part in pattern.split("/") if part not in {"", "."}]
+
+    @lru_cache(maxsize=None)
+    def match(i: int, j: int) -> bool:
+        if j == len(patterns):
+            return i == len(parts)
+        if patterns[j] == "**":
+            return match(i, j + 1) or (i < len(parts) and match(i + 1, j))
+        return (i < len(parts) and fnmatch.fnmatchcase(parts[i], patterns[j])
+                and match(i + 1, j + 1))
+
+    return match(0, 0)
+
+
+def _affected_workflows(
+    parsed: dict[str, WorkflowInfo], composites: dict[str, list[StepInfo]], changed: set[str]
+) -> set[str]:
+    """Propagate changed local action/workflow metadata through all callers."""
+    def action_dependencies(steps: list[StepInfo], seen: set[str]) -> bool:
+        for step in steps:
+            key = step.uses.rstrip("/")
+            if not key.startswith("./") or key in seen:
+                continue
+            seen.add(key)
+            path = key[2:]
+            if any(f"{path}/action.{ext}" in changed for ext in ("yml", "yaml")):
+                return True
+            if action_dependencies(composites.get(key, []), seen):
+                return True
+        return False
+
+    affected = {path for path in parsed if path in changed}
+    while True:
+        previous = len(affected)
+        for path, workflow in parsed.items():
+            if path in affected:
+                continue
+            for job in workflow.jobs.values():
+                if ((job.uses.startswith("./") and job.uses[2:] in (changed | affected))
+                        or action_dependencies(job.steps, set())):
+                    affected.add(path)
+                    break
+        if len(affected) == previous:
+            return affected
+
+
+def audit_repo(root: Path, *, ignore_rules: set[str] | None = None,
+               include_files: set[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     root = root.resolve()
     workflows_dir = root / ".github" / "workflows"
@@ -3031,12 +3111,16 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
     scanned: list[str] = []
     for wf_path in workflow_files:
         rel = wf_path.relative_to(root).as_posix()
-        scanned.append(rel)
         text = wf_path.read_text(encoding="utf-8", errors="ignore")
         parsed_workflows[rel] = parse_workflow(rel, text)
 
     findings: list[Finding] = []
+    affected = (_affected_workflows(parsed_workflows, composite_actions, include_files)
+                if include_files is not None else set(parsed_workflows))
     for rel, wf_info in parsed_workflows.items():
+        if rel not in affected:
+            continue
+        scanned.append(rel)
         findings.extend(
             audit_workflow(
                 wf_info,
@@ -3052,11 +3136,23 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
         gl_path = root / gl_name
         if gl_path.is_file():
             rel = gl_path.relative_to(root).as_posix()
+            include_patterns: set[str] = set()
+            include_paths: set[str] = set()
             gl_findings, gl_files, opq = audit_gitlab_ci(
                 rel,
                 gl_path.read_text(encoding="utf-8", errors="ignore"),
                 repo_root=root,
+                include_patterns=include_patterns,
+                include_paths=include_paths,
             )
+            if include_files is not None and not (
+                include_files.intersection(gl_files)
+                or include_files.intersection(include_paths)
+                or any(_matches_local_include(path, pattern)
+                       for path in include_files if not (root / path).exists()
+                       for pattern in include_patterns)
+            ):
+                continue
             findings.extend(gl_findings)
             gitlab_scanned.extend(gl_files)
             gitlab_opaque_includes += opq
@@ -3064,7 +3160,7 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
 
     # Bitbucket Pipelines support (literal step bodies)
     bitbucket = root / "bitbucket-pipelines.yml"
-    if bitbucket.is_file():
+    if bitbucket.is_file() and (include_files is None or bitbucket.name in include_files):
         rel = bitbucket.relative_to(root).as_posix()
         scanned.append(rel)
         findings.extend(audit_bitbucket_pipelines(rel, bitbucket.read_text(encoding="utf-8", errors="ignore")))
@@ -3075,6 +3171,8 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
         cc_path = root / ".circleci" / cc_name
         if cc_path.is_file():
             rel = cc_path.relative_to(root).as_posix()
+            if include_files is not None and rel not in include_files:
+                continue
             circleci_scanned.append(rel)
             scanned.append(rel)
             findings.extend(
@@ -3086,6 +3184,8 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
     has_root_dockerignore = (root / ".dockerignore").is_file()
     for df_path in _discover_dockerfiles(root):
         rel = df_path.relative_to(root).as_posix()
+        if include_files is not None and rel not in include_files:
+            continue
         dockerfiles_scanned.append(rel)
         local_ignore = has_root_dockerignore or (df_path.parent / ".dockerignore").is_file()
         findings.extend(
@@ -3120,6 +3220,8 @@ def format_report(data: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"Greenlight CI Audit ({data['elapsed_ms']}ms)")
     lines.append(f"Target: {data['root']}")
+    if "changed_since" in data:
+        lines.append(f"Changed since: {data['changed_since']}")
     scanned = data["workflows_scanned"]
     dockerfiles = data.get("dockerfiles_scanned", [])
     if not scanned and not dockerfiles:
@@ -3228,6 +3330,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if any findings are reported.",
     )
     greenlight_config.add_ignore_options(parser)
+    greenlight_config.add_changed_since_option(parser)
     args = parser.parse_args(argv)
     if args.list_rules:
         rows = [
@@ -3249,7 +3352,15 @@ def main(argv: list[str] | None = None) -> int:
     ignored = greenlight_config.ignore_rules(target, args)
     if ignored is None:
         return 2
-    data = audit_repo(target, ignore_rules=ignored)
+    try:
+        include_files = (greenlight_config.changed_files(target, args.changed_since)
+                         if args.changed_since is not None else None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    data = audit_repo(target, ignore_rules=ignored, include_files=include_files)
+    if args.changed_since is not None:
+        data["changed_since"] = args.changed_since
     if args.json:
         print(json.dumps(data, indent=2))
     else:

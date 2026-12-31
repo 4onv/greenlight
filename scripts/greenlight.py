@@ -159,6 +159,8 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*_spec.rb",
     "**/*_test.rb",
     "**/test_*.rb",
+    "**/*Test.swift",
+    "**/*Tests.swift",
     "**/tests/**",
 )
 

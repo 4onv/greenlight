@@ -2295,6 +2295,94 @@ e2e:
             self.assertIn("turbo run test --affected", stack_data["baseline_commands"]["typescript-js"]["affected_pr"])
 
 
+class CircleCiAuditTests(unittest.TestCase):
+    MESSY = """\
+version: 2.1
+jobs:
+  test:
+    docker:
+      - image: cimg/node:latest
+    steps:
+      - checkout
+      - run: npm ci
+      - run: npm test || true
+workflows:
+  ci:
+    jobs:
+      - test
+"""
+
+    CLEAN = """\
+version: 2.1
+jobs:
+  test:
+    docker:
+      - image: cimg/node:20.11
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - deps-{{ checksum "package-lock.json" }}
+      - run: npm ci
+      - save_cache:
+          key: deps-{{ checksum "package-lock.json" }}
+          paths:
+            - node_modules
+      - run:
+          name: Tests
+          command: npm test
+          no_output_timeout: 5m
+workflows:
+  ci:
+    jobs:
+      - test
+"""
+
+    def test_messy_circleci_config(self) -> None:
+        findings = audit_ci.audit_circleci(".circleci/config.yml", self.MESSY)
+        rules = {f.rule for f in findings}
+        self.assertTrue(
+            {
+                "circleci-missing-cache",
+                "ci-masked-failure",
+                "circleci-missing-no-output-timeout",
+                "circleci-floating-docker-image",
+            }.issubset(rules),
+            f"Missing CircleCI rules: {rules}",
+        )
+
+    def test_clean_circleci_config(self) -> None:
+        findings = audit_ci.audit_circleci(".circleci/config.yml", self.CLEAN)
+        self.assertEqual(findings, [])
+
+    def test_circleci_discovery_classify_and_detect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cc_dir = root / ".circleci"
+            cc_dir.mkdir()
+            (cc_dir / "config.yml").write_text(self.MESSY, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            self.assertEqual(data["circleci_scanned"], [".circleci/config.yml"])
+            self.assertIn(".circleci/config.yml", data["workflows_scanned"])
+            self.assertTrue(
+                any(f["rule"] == "circleci-missing-cache" for f in data["findings"])
+            )
+
+            stack_data = detect_stack.detect_repo(root)
+            self.assertIn(".circleci/config.yml", stack_data["circleci"])
+            self.assertIn(".circleci/config.yml", stack_data["ci_workflows"])
+
+        self.assertEqual(guardrail_hook.classify_file(".circleci/config.yml"), "workflow")
+        self.assertIn("/.circleci/**", greenlight._SPARSE_CHECKOUT_PATTERNS)
+        for rule in (
+            "circleci-missing-cache",
+            "circleci-missing-no-output-timeout",
+            "circleci-floating-docker-image",
+        ):
+            self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+
 class CiHistoryTests(unittest.TestCase):
     def _sample_snapshot(self) -> dict[str, object]:
         return {

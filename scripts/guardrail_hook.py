@@ -132,7 +132,10 @@ def classify_file(file_path: str) -> str | None:
     if (
         ("/.github/workflows/" in low_norm or low_norm.startswith(".github/workflows/"))
         and path.suffix.lower() in {".yml", ".yaml"}
-    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"}:
+    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"} or (
+        ("/.circleci/" in low_norm or low_norm.startswith(".circleci/"))
+        and low_name in {"config.yml", "config.yaml"}
+    ):
         return "workflow"
 
     if RUNNER_CONFIG_RE.match(name):

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Bitbucket Pipelines, Dockerfiles).
+"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, Dockerfiles).
 
 Scans:
   - `.github/workflows/*.yml` / `*.yaml` (with local reusable workflow & composite action resolution,
     graph-semantic `needs:` output/artifact checking, and `merge_group` concurrency-group evaluation)
   - `.gitlab-ci.yml` / `.gitlab-ci.yaml` (with recursive local `include:` and `extends:` template resolution)
   - `bitbucket-pipelines.yml` (literal step scripts, caches and time limits)
+  - `.circleci/config.yml` / `.circleci/config.yaml`
   - `Dockerfile*` (layer ordering, BuildKit cache mounts, `.dockerignore`)
 
 Uses Python stdlib only with line-aware parsing and zero external dependencies.
@@ -2393,6 +2394,123 @@ def audit_gitlab_ci(
 
 
 # ---------------------------------------------------------------------------
+# CircleCI (`.circleci/config.yml`) Auditor
+# ---------------------------------------------------------------------------
+
+_CIRCLECI_INSTALL_RE = re.compile(
+    r"\b(?:npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|pip3?\s+install|uv\s+sync|go\s+test|cargo\s+(?:test|build|fetch))\b"
+)
+_CIRCLECI_CACHE_RE = re.compile(r"\b(?:restore_cache|save_cache)\b|install-packages|/cache\b")
+_CIRCLECI_BUILD_RE = re.compile(
+    r"\b(?:npm\s+(?:test|run\s+build)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|make\s+(?:test|build)|gradlew\s+(?:test|build)|mvnw?\s+(?:test|package))\b",
+    re.I,
+)
+
+
+def audit_circleci(rel_path: str, text: str) -> list[Finding]:
+    """Audit `.circleci/config.yml` for cache, masking and timeout traps."""
+    lines = text.splitlines()
+    findings: list[Finding] = []
+
+    # Floating Docker executor images anywhere in the config.
+    for idx, raw in enumerate(lines, start=1):
+        code = _strip_comment(raw)
+        m = re.search(r"^\s*-?\s*image\s*:\s*(\S+)", code)
+        if not m:
+            continue
+        image = _unquote(m.group(1))
+        name = image.split("@")[0]
+        if "@" not in image and (":" not in name.rsplit("/", 1)[-1] or name.endswith(":latest")):
+            findings.append(
+                Finding(
+                    rule="circleci-floating-docker-image",
+                    severity="low",
+                    file=rel_path,
+                    line=idx,
+                    job="(executor)",
+                    message=f"Docker executor image `{image}` floats on `latest` (unpinned, cache-hostile).",
+                    fix="Pin the executor image to a specific version tag or digest.",
+                )
+            )
+
+    # Jobs live one level under the top-level `jobs:` key.
+    jobs: dict[str, dict[str, Any]] = {}
+    in_jobs = False
+    current: str | None = None
+    for idx, raw in enumerate(lines):
+        code = _strip_comment(raw).rstrip()
+        if not code.strip():
+            if current:
+                jobs[current]["lines"].append(raw)
+            continue
+        indent = _indent(code)
+        if indent == 0:
+            kv = _split_kv(code)
+            in_jobs = bool(kv and kv[0] == "jobs")
+            current = None
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2:
+            kv = _split_kv(code)
+            if kv:
+                current = kv[0]
+                jobs[current] = {"line": idx + 1, "lines": []}
+                continue
+        if current:
+            jobs[current]["lines"].append(raw)
+
+    for jname, jmeta in jobs.items():
+        body = "\n".join(jmeta["lines"])
+        line = jmeta["line"]
+        is_test_or_build = bool(TEST_CMD_RE.search(body) or _CIRCLECI_BUILD_RE.search(body))
+
+        if _CIRCLECI_INSTALL_RE.search(body) and not _CIRCLECI_CACHE_RE.search(body):
+            findings.append(
+                Finding(
+                    rule="circleci-missing-cache",
+                    severity="medium",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"CircleCI job `{jname}` installs dependencies or builds without `restore_cache`/`save_cache` (or a caching orb step).",
+                    fix="Add `restore_cache` before the install step and `save_cache` after it, keyed on your lockfile checksum.",
+                )
+            )
+
+        if is_test_or_build and "no_output_timeout" not in body:
+            findings.append(
+                Finding(
+                    rule="circleci-missing-no-output-timeout",
+                    severity="low",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"CircleCI job `{jname}` runs tests/builds without `no_output_timeout` (a hung step waits for the 10m default).",
+                    fix="Set `no_output_timeout` on the run step (e.g. `no_output_timeout: 5m`) so hung steps fail fast.",
+                )
+            )
+
+        for off, raw in enumerate(jmeta["lines"], start=line + 1):
+            code = _strip_comment(raw)
+            if (TEST_CMD_RE.search(code) or _CIRCLECI_BUILD_RE.search(code)) and MASKED_FAILURE_RE.search(code):
+                findings.append(
+                    Finding(
+                        rule="ci-masked-failure",
+                        severity="high",
+                        file=rel_path,
+                        line=off,
+                        job=jname,
+                        message=f"Test/build command in `{jname}` swallows failure with `|| true` / `|| :`.",
+                        fix="Remove `|| true` so failing tests fail the pipeline.",
+                    )
+                )
+                break
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Bitbucket Pipelines (`bitbucket-pipelines.yml`) Auditor
 # ---------------------------------------------------------------------------
 
@@ -2901,6 +3019,18 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
         scanned.append(rel)
         findings.extend(audit_bitbucket_pipelines(rel, bitbucket.read_text(encoding="utf-8", errors="ignore")))
 
+    # CircleCI support
+    circleci_scanned: list[str] = []
+    for cc_name in ("config.yml", "config.yaml"):
+        cc_path = root / ".circleci" / cc_name
+        if cc_path.is_file():
+            rel = cc_path.relative_to(root).as_posix()
+            circleci_scanned.append(rel)
+            scanned.append(rel)
+            findings.extend(
+                audit_circleci(rel, cc_path.read_text(encoding="utf-8", errors="ignore"))
+            )
+
     # Dockerfile support
     dockerfiles_scanned: list[str] = []
     has_root_dockerignore = (root / ".dockerignore").is_file()
@@ -2928,6 +3058,7 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
         "composite_actions_resolved": sorted(composite_actions.keys()),
         "gitlab_ci_scanned": gitlab_scanned,
         "gitlab_opaque_includes": gitlab_opaque_includes,
+        "circleci_scanned": circleci_scanned,
         "dockerfiles_scanned": dockerfiles_scanned,
         "finding_count": len(findings),
         "findings": [asdict(f) for f in findings],
@@ -2942,7 +3073,7 @@ def format_report(data: dict[str, Any]) -> str:
     scanned = data["workflows_scanned"]
     dockerfiles = data.get("dockerfiles_scanned", [])
     if not scanned and not dockerfiles:
-        lines.append("No GitHub Actions workflows, GitLab CI configs, Bitbucket Pipelines, or Dockerfiles found.")
+        lines.append("No GitHub Actions workflows, GitLab CI configs, Bitbucket Pipelines, CircleCI configs, or Dockerfiles found.")
         return "\n".join(lines)
 
     if scanned:
@@ -2971,7 +3102,7 @@ def format_report(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, and Dockerfiles for high-signal CI bottlenecks."
+        description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, and Dockerfiles for high-signal CI bottlenecks."
     )
     parser.add_argument(
         "path",

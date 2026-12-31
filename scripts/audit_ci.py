@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Dockerfiles).
+"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, Dockerfiles).
 
 Scans:
   - `.github/workflows/*.yml` / `*.yaml` (with local reusable workflow & composite action resolution,
     graph-semantic `needs:` output/artifact checking, and `merge_group` concurrency-group evaluation)
   - `.gitlab-ci.yml` / `.gitlab-ci.yaml` (with recursive local `include:` and `extends:` template resolution)
+  - `bitbucket-pipelines.yml` (literal step scripts, caches and time limits)
+  - `.circleci/config.yml` / `.circleci/config.yaml`
   - `Dockerfile*` (layer ordering, BuildKit cache mounts, `.dockerignore`)
 
 Uses Python stdlib only with line-aware parsing and zero external dependencies.
@@ -668,6 +670,13 @@ BACKEND_CMD_RE = re.compile(
 )
 JS_TS_TEST_CMD_RE = re.compile(
     r"\b(?:vitest|jest|playwright\s+test|cypress|mocha|ava|bun\s+test|pnpm\s+(?:run\s+)?test|npm\s+(?:run\s+)?test|yarn\s+test)\b",
+    re.I,
+)
+HISTORY_CONSUMER_RE = re.compile(
+    r"\b(?:git\s+(?:log|diff|blame|describe|rev-list|merge-base)|"
+    r"vitest\s+--changed|jest\s+--changedSince|playwright\s+--only-changed|"
+    r"turbo\s+--affected|nx\s+affected|verify_integrity\.py|"
+    r"paths-filter|changed-files|codecov|sonar|changesets|semantic-release|goreleaser)\b",
     re.I,
 )
 GATE_OR_RELEASE_JOB_RE = re.compile(
@@ -1970,6 +1979,34 @@ def _audit_job_caches_and_footguns(
                     )
                 )
 
+    # 5z. actions/checkout with fetch-depth: 0 on PR/push test or build jobs
+    if not is_release_job and (TEST_CMD_RE.search(all_runs) or FRONTEND_BUILD_CMD_RE.search(all_runs)):
+        has_history_consumer = bool(HISTORY_CONSUMER_RE.search(all_runs)) or any(
+            HISTORY_CONSUMER_RE.search(u) for u in all_uses
+        )
+        if not has_history_consumer:
+            checkout_step = next(
+                (
+                    s
+                    for s in expanded_steps
+                    if "actions/checkout" in s.uses.lower()
+                    and str(s.with_map.get("fetch-depth", "")).strip().strip("\"'") == "0"
+                ),
+                None,
+            )
+            if checkout_step is not None:
+                findings.append(
+                    Finding(
+                        rule="checkout-full-history-in-pr",
+                        severity="low",
+                        file=wf.path,
+                        line=checkout_step.line,
+                        job=job.job_id,
+                        message=f"Job `{job.job_id}` checks out full git history (`fetch-depth: 0`) for test/build commands that do not inspect history.",
+                        fix="Omit `fetch-depth: 0` to use the shallow default (`fetch-depth: 1`), or move history-dependent checks to a dedicated job.",
+                    )
+                )
+
 
 # ---------------------------------------------------------------------------
 # GitLab CI (`.gitlab-ci.yml`) Auditor — with recursive `include:` & `extends:`
@@ -2357,6 +2394,246 @@ def audit_gitlab_ci(
 
 
 # ---------------------------------------------------------------------------
+# CircleCI (`.circleci/config.yml`) Auditor
+# ---------------------------------------------------------------------------
+
+_CIRCLECI_INSTALL_RE = re.compile(
+    r"\b(?:npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|pip3?\s+install|uv\s+sync|go\s+test|cargo\s+(?:test|build|fetch))\b"
+)
+_CIRCLECI_CACHE_RE = re.compile(r"\b(?:restore_cache|save_cache)\b|install-packages|/cache\b")
+_CIRCLECI_BUILD_RE = re.compile(
+    r"\b(?:npm\s+(?:test|run\s+build)|yarn\s+(?:test|build)|pnpm\s+(?:test|build)|make\s+(?:test|build)|gradlew\s+(?:test|build)|mvnw?\s+(?:test|package))\b",
+    re.I,
+)
+
+
+def audit_circleci(rel_path: str, text: str) -> list[Finding]:
+    """Audit `.circleci/config.yml` for cache, masking and timeout traps."""
+    lines = text.splitlines()
+    findings: list[Finding] = []
+
+    # Floating Docker executor images anywhere in the config.
+    for idx, raw in enumerate(lines, start=1):
+        code = _strip_comment(raw)
+        m = re.search(r"^\s*-?\s*image\s*:\s*(\S+)", code)
+        if not m:
+            continue
+        image = _unquote(m.group(1))
+        name = image.split("@")[0]
+        if "@" not in image and (":" not in name.rsplit("/", 1)[-1] or name.endswith(":latest")):
+            findings.append(
+                Finding(
+                    rule="circleci-floating-docker-image",
+                    severity="low",
+                    file=rel_path,
+                    line=idx,
+                    job="(executor)",
+                    message=f"Docker executor image `{image}` floats on `latest` (unpinned, cache-hostile).",
+                    fix="Pin the executor image to a specific version tag or digest.",
+                )
+            )
+
+    # Jobs live one level under the top-level `jobs:` key.
+    jobs: dict[str, dict[str, Any]] = {}
+    in_jobs = False
+    current: str | None = None
+    for idx, raw in enumerate(lines):
+        code = _strip_comment(raw).rstrip()
+        if not code.strip():
+            if current:
+                jobs[current]["lines"].append(raw)
+            continue
+        indent = _indent(code)
+        if indent == 0:
+            kv = _split_kv(code)
+            in_jobs = bool(kv and kv[0] == "jobs")
+            current = None
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2:
+            kv = _split_kv(code)
+            if kv:
+                current = kv[0]
+                jobs[current] = {"line": idx + 1, "lines": []}
+                continue
+        if current:
+            jobs[current]["lines"].append(raw)
+
+    for jname, jmeta in jobs.items():
+        body = "\n".join(jmeta["lines"])
+        line = jmeta["line"]
+        is_test_or_build = bool(TEST_CMD_RE.search(body) or _CIRCLECI_BUILD_RE.search(body))
+
+        if _CIRCLECI_INSTALL_RE.search(body) and not _CIRCLECI_CACHE_RE.search(body):
+            findings.append(
+                Finding(
+                    rule="circleci-missing-cache",
+                    severity="medium",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"CircleCI job `{jname}` installs dependencies or builds without `restore_cache`/`save_cache` (or a caching orb step).",
+                    fix="Add `restore_cache` before the install step and `save_cache` after it, keyed on your lockfile checksum.",
+                )
+            )
+
+        if is_test_or_build and "no_output_timeout" not in body:
+            findings.append(
+                Finding(
+                    rule="circleci-missing-no-output-timeout",
+                    severity="low",
+                    file=rel_path,
+                    line=line,
+                    job=jname,
+                    message=f"CircleCI job `{jname}` runs tests/builds without `no_output_timeout` (a hung step waits for the 10m default).",
+                    fix="Set `no_output_timeout` on the run step (e.g. `no_output_timeout: 5m`) so hung steps fail fast.",
+                )
+            )
+
+        for off, raw in enumerate(jmeta["lines"], start=line + 1):
+            code = _strip_comment(raw)
+            if (TEST_CMD_RE.search(code) or _CIRCLECI_BUILD_RE.search(code)) and MASKED_FAILURE_RE.search(code):
+                findings.append(
+                    Finding(
+                        rule="ci-masked-failure",
+                        severity="high",
+                        file=rel_path,
+                        line=off,
+                        job=jname,
+                        message=f"Test/build command in `{jname}` swallows failure with `|| true` / `|| :`.",
+                        fix="Remove `|| true` so failing tests fail the pipeline.",
+                    )
+                )
+                break
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Bitbucket Pipelines (`bitbucket-pipelines.yml`) Auditor
+# ---------------------------------------------------------------------------
+
+_BITBUCKET_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|uv\s+sync|npm\s+(?:ci|install)|(?:pnpm|yarn|bun)\s+install|"
+    r"go\s+mod\s+download|cargo\s+fetch|mvn\s+dependency:go-offline)\b",
+    re.I,
+)
+_BITBUCKET_BUILD_RE = re.compile(r"\b(?:go\s+build|cargo\s+build|mvnw?\s+(?:package|verify)|gradlew?\s+build)\b", re.I)
+
+
+def _bitbucket_properties(
+    rows: list[tuple[int, str]],
+) -> dict[str, tuple[int, str, list[tuple[int, str]]]]:
+    """Separate immediate YAML mapping keys from their child lines."""
+    keys = [(i, _split_kv(raw)) for i, (_, raw) in enumerate(rows) if _split_kv(raw)]
+    if not keys:
+        return {}
+    indent = min(_indent(rows[i][1]) for i, _ in keys)
+    keys = [(i, kv) for i, kv in keys if _indent(rows[i][1]) == indent]
+    properties: dict[str, tuple[int, str, list[tuple[int, str]]]] = {}
+    for pos, (idx, kv) in enumerate(keys):
+        assert kv is not None
+        end = keys[pos + 1][0] if pos + 1 < len(keys) else len(rows)
+        properties[kv[0]] = (rows[idx][0], kv[1], rows[idx + 1 : end])
+    return properties
+
+
+def _bitbucket_commands(
+    script: tuple[int, str, list[tuple[int, str]]],
+) -> list[tuple[int, str]]:
+    line, val, rows = script
+    if val:
+        return [(line, cmd) for cmd in _parse_inline_list(val)]
+    items = [i for i, (_, raw) in enumerate(rows) if raw.lstrip().startswith("- ")]
+    if not items:
+        return []
+    indent = min(_indent(rows[i][1]) for i in items)
+    items = [i for i in items if _indent(rows[i][1]) == indent]
+    commands: list[tuple[int, str]] = []
+    for pos, idx in enumerate(items):
+        line, raw = rows[idx]
+        item = raw.strip()[2:].strip()
+        if re.match(r"^pipe\s*:", item):
+            continue  # Named pipes and their variables are not literal shell commands.
+        if item.startswith(("|", ">")):
+            end = items[pos + 1] if pos + 1 < len(items) else len(rows)
+            block = [(n, raw.strip()) for n, raw in rows[idx + 1 : end]]
+            if item.startswith(">") and block:
+                commands.append((block[0][0], " ".join(raw for _, raw in block)))
+            else:
+                commands.extend(block)
+        else:
+            commands.append((line, _unquote(item)))
+    return commands
+
+
+def audit_bitbucket_pipelines(rel_path: str, text: str) -> list[Finding]:
+    """Audit literal Bitbucket steps; do not expand aliases or execute commands."""
+    rows = [(i, _strip_comment(raw).rstrip()) for i, raw in enumerate(text.splitlines(), start=1)]
+    rows = [(i, raw) for i, raw in rows if raw.strip()]
+
+    def configured(val: str) -> bool:
+        return _unquote(val).lower() not in {"", "null", "~", "[]", "{}"}
+
+    global_max_time = False
+    for idx, (_, raw) in enumerate(rows):
+        kv = _split_kv(raw)
+        if _indent(raw) == 0 and kv and kv[0] == "options":
+            end = next((i for i in range(idx + 1, len(rows)) if _indent(rows[i][1]) == 0), len(rows))
+            opts = _bitbucket_properties(rows[idx + 1 : end])
+            global_max_time = (
+                configured(_parse_inline_map(kv[1]).get("max-time", ""))
+                or configured(opts.get("max-time", (0, "", []))[1])
+            )
+            break
+
+    findings: list[Finding] = []
+    for idx, (line, raw) in enumerate(rows):
+        if not re.match(r"^\s*-\s+step\s*:\s*(?:&[\w.-]+)?\s*$", raw):
+            continue  # Alias references are not independent literal step bodies.
+        end = next(
+            (i for i in range(idx + 1, len(rows)) if _indent(rows[i][1]) <= _indent(raw)),
+            len(rows),
+        )
+        props = _bitbucket_properties(rows[idx + 1 : end])
+        if "script" not in props:
+            continue
+        name = _unquote(props.get("name", (0, "", []))[1]) or f"step at line {line}"
+        commands = _bitbucket_commands(props["script"])
+        body = "\n".join(cmd for _, cmd in commands)
+        is_test = bool(TEST_CMD_RE.search(body) or JS_TS_TEST_CMD_RE.search(body))
+        is_build = bool(FRONTEND_BUILD_CMD_RE.search(body) or _BITBUCKET_BUILD_RE.search(body))
+        cache = props.get("caches", (0, "", []))
+        has_cache = configured(cache[1]) or any(
+            item.strip().startswith("- ") and configured(item.strip()[2:]) for _, item in cache[2]
+        )
+        has_timeout = global_max_time or configured(props.get("max-time", (0, "", []))[1])
+
+        def add(rule: str, severity: str, at: int, message: str, fix: str) -> None:
+            findings.append(Finding(rule, severity, rel_path, at, name, message, fix))
+
+        if not has_cache and (is_test or is_build or _BITBUCKET_INSTALL_RE.search(body)):
+            add("bitbucket-missing-cache", "medium", line,
+                f"Bitbucket step `{name}` installs dependencies or runs tests/builds without configured `caches:`.",
+                "Add a built-in or lockfile-keyed custom dependency cache to this step.")
+        if not has_timeout and (is_test or is_build):
+            add("bitbucket-missing-max-time", "low", line,
+                f"Bitbucket test/build step `{name}` has no step or global `max-time:`.",
+                "Set a suitable `max-time:` for this step or under top-level options.")
+        for at, cmd in commands:
+            if (TEST_CMD_RE.search(cmd) or JS_TS_TEST_CMD_RE.search(cmd)) and MASKED_FAILURE_RE.search(cmd):
+                add("ci-masked-failure", "high", at,
+                    f"Test command in `{name}` swallows failure with `|| true` / `; true`.",
+                    "Remove the failure mask so failing tests fail the pipeline.")
+            if re.search(r"\bgo\s+test\b[^\n]*-count=1\b", cmd):
+                add("go-test-count-1", "high", at,
+                    f"Step `{name}` passes `-count=1` to `go test`, busting the test result cache.",
+                    "Drop global `-count=1` so unchanged package test results can be cached.")
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Dockerfile Layer Order & BuildKit Cache Auditor
 # ---------------------------------------------------------------------------
 
@@ -2432,6 +2709,100 @@ def _docker_apt_risks(inst: str) -> tuple[bool, bool]:
     return recommends, lists and not cached
 
 
+def _docker_run_tokens(inst: str) -> list[str] | None:
+    lexer = shlex.shlex(inst, posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)[1:]  # Skip RUN.
+    except ValueError:
+        return None  # Incomplete shell quoting.
+
+
+def _mount_cache_target(token: str, target_re: str) -> bool:
+    if not token.startswith("--mount="):
+        return False
+    options = token[len("--mount="):].split(",")
+    return "type=cache" in options and any(re.fullmatch(target_re, opt) for opt in options)
+
+
+def _docker_apk_uncached(inst: str) -> bool:
+    """Return whether RUN invokes `apk add` without `--no-cache`, cleanup, or cache mount."""
+    if "apk" not in inst:
+        return False
+    tokens = _docker_run_tokens(inst)
+    if tokens is None:
+        return False
+
+    cached = uncached_add = False
+    command: list[str] = []
+    for token in tokens + [";"]:
+        if not command and token.startswith("--mount="):
+            if _mount_cache_target(token, r"(?:target|dst|destination)=/var/cache/apk/?"):
+                cached = True
+            continue
+        if not command and re.match(r"(?:--[a-z-]+|[A-Za-z_][A-Za-z0-9_]*)=", token):
+            continue
+        if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+            command.append(token)
+            continue
+        if command and command[0] == "apk" and "add" in command:
+            if "--no-cache" not in command:
+                uncached_add = True
+        elif command and command[0] == "rm" and "/var/cache/apk/*" in command:
+            uncached_add = False
+        command = []
+    return uncached_add and not cached
+
+
+def _docker_pip_uncached(inst: str, *, pip_no_cache_env: bool) -> bool:
+    """Return whether RUN invokes `pip install` or `pip3 install` without disabling/caching wheels."""
+    if "pip" not in inst or pip_no_cache_env:
+        return False
+    tokens = _docker_run_tokens(inst)
+    if tokens is None:
+        return False
+
+    cached = False
+    command: list[str] = []
+    cmd_env_no_cache = False
+    for token in tokens + [";"]:
+        if not command and token.startswith("--mount="):
+            if _mount_cache_target(token, r"(?:target|dst|destination)=.*/\.?cache/pip/?"):
+                cached = True
+            continue
+        if not command and re.match(r"PIP_NO_CACHE_DIR=", token):
+            val = token.split("=", 1)[1].lower()
+            if val in {"1", "true", "yes", "on"}:
+                cmd_env_no_cache = True
+            continue
+        if not command and re.match(r"(?:--[a-z-]+|[A-Za-z_][A-Za-z0-9_]*)=", token):
+            continue
+        if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+            command.append(token)
+            continue
+        if command and command[0] in {"pip", "pip3"} and "install" in command:
+            if "--no-cache-dir" not in command and not cmd_env_no_cache:
+                return not cached
+        command = []
+        cmd_env_no_cache = False
+    return False
+
+
+def _env_sets_pip_no_cache_dir(inst: str) -> bool | None:
+    """Parse `ENV PIP_NO_CACHE_DIR...` returning True/False if set, else None."""
+    if "PIP_NO_CACHE_DIR" not in inst:
+        return None
+    m = re.search(r"\bPIP_NO_CACHE_DIR(?:=|\s+)([^\s]+)", inst)
+    if not m:
+        return None
+    val = m.group(1).strip("\"'").lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> list[Finding]:
     findings: list[Finding] = []
     instructions = _join_dockerfile_continuations(text)
@@ -2442,12 +2813,20 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
     any_broad_copy = False
     reported_copy_before_deps = False
     reported_missing_mount = False
+    pip_no_cache_env = False
 
     for lineno, inst in instructions:
         upper_head = inst.split(None, 1)[0].upper() if inst.split() else ""
         if upper_head == "FROM":
             broad_copy_line = None
             reported_copy_before_deps = False
+            pip_no_cache_env = False
+            continue
+
+        if upper_head == "ENV":
+            parsed = _env_sets_pip_no_cache_dir(inst)
+            if parsed is not None:
+                pip_no_cache_env = parsed
             continue
 
         if upper_head in {"COPY", "ADD"}:
@@ -2458,6 +2837,30 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
             continue
 
         if upper_head == "RUN":
+            if _docker_apk_uncached(inst):
+                findings.append(
+                    Finding(
+                        rule="dockerfile-apk-without-no-cache",
+                        severity="medium",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="Alpine package indexes can remain in this image layer.",
+                        fix="Use `apk add --no-cache`, append `&& rm -rf /var/cache/apk/*`, or mount `--mount=type=cache,target=/var/cache/apk`.",
+                    )
+                )
+            if _docker_pip_uncached(inst, pip_no_cache_env=pip_no_cache_env):
+                findings.append(
+                    Finding(
+                        rule="dockerfile-pip-without-no-cache-dir",
+                        severity="low",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="`pip install` caches downloaded wheels inside the image layer.",
+                        fix="Pass `--no-cache-dir`, set `ENV PIP_NO_CACHE_DIR=1`, or mount `--mount=type=cache,target=/root/.cache/pip`.",
+                    )
+                )
             recommends, lists = _docker_apt_risks(inst)
             if recommends:
                 findings.append(
@@ -2609,6 +3012,25 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
             gitlab_opaque_includes += opq
             scanned.extend(gl_files)
 
+    # Bitbucket Pipelines support (literal step bodies)
+    bitbucket = root / "bitbucket-pipelines.yml"
+    if bitbucket.is_file():
+        rel = bitbucket.relative_to(root).as_posix()
+        scanned.append(rel)
+        findings.extend(audit_bitbucket_pipelines(rel, bitbucket.read_text(encoding="utf-8", errors="ignore")))
+
+    # CircleCI support
+    circleci_scanned: list[str] = []
+    for cc_name in ("config.yml", "config.yaml"):
+        cc_path = root / ".circleci" / cc_name
+        if cc_path.is_file():
+            rel = cc_path.relative_to(root).as_posix()
+            circleci_scanned.append(rel)
+            scanned.append(rel)
+            findings.extend(
+                audit_circleci(rel, cc_path.read_text(encoding="utf-8", errors="ignore"))
+            )
+
     # Dockerfile support
     dockerfiles_scanned: list[str] = []
     has_root_dockerignore = (root / ".dockerignore").is_file()
@@ -2636,6 +3058,7 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
         "composite_actions_resolved": sorted(composite_actions.keys()),
         "gitlab_ci_scanned": gitlab_scanned,
         "gitlab_opaque_includes": gitlab_opaque_includes,
+        "circleci_scanned": circleci_scanned,
         "dockerfiles_scanned": dockerfiles_scanned,
         "finding_count": len(findings),
         "findings": [asdict(f) for f in findings],
@@ -2650,7 +3073,7 @@ def format_report(data: dict[str, Any]) -> str:
     scanned = data["workflows_scanned"]
     dockerfiles = data.get("dockerfiles_scanned", [])
     if not scanned and not dockerfiles:
-        lines.append("No GitHub Actions workflows, GitLab CI configs, or Dockerfiles found.")
+        lines.append("No GitHub Actions workflows, GitLab CI configs, Bitbucket Pipelines, CircleCI configs, or Dockerfiles found.")
         return "\n".join(lines)
 
     if scanned:
@@ -2679,7 +3102,7 @@ def format_report(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit GitHub Actions, GitLab CI, and Dockerfiles for high-signal CI bottlenecks."
+        description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, and Dockerfiles for high-signal CI bottlenecks."
     )
     parser.add_argument(
         "path",

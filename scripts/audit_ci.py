@@ -918,7 +918,7 @@ def _workflow_has_ci_work(
             return True
         if re.search(r"\b(?:pytest|cargo|go\s+test|vitest|jest|playwright|mypy|ruff|oxlint|tsc|tsgo|eslint|docker\s+build)\b", runs, re.I):
             return True
-        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-java", "setup-dotnet", "setup-uv", "setup-bun", "setup-rust-toolchain", "rust-cache", "build-push-action")):
+        if any(k in u for u in uses for k in ("setup-python", "setup-node", "setup-go", "setup-java", "setup-dotnet", "setup-ruby", "setup-php", "setup-uv", "setup-bun", "setup-rust-toolchain", "rust-cache", "build-push-action")):
             return True
     return False
 
@@ -1758,6 +1758,56 @@ def _audit_job_caches_and_footguns(
                     job=job.job_id,
                     message=f"Job `{job.job_id}` runs `dotnet restore/build/test` without `actions/setup-dotnet` `cache: true`.",
                     fix="Set `cache: true` on `actions/setup-dotnet` and provide `cache-dependency-path` for your project lock files.",
+                )
+            )
+
+    setup_ruby = next(
+        (s for s in expanded_steps if "ruby/setup-ruby" in s.uses.lower()), None
+    )
+    ruby_builds = bool(re.search(
+        r"(?<![\w./-])(?:bundle\s+(?:install|exec)|(?:\./)?(?:bin/)?(?:rspec|rake))(?![\w./-])",
+        all_runs,
+    ))
+    if setup_ruby is not None and ruby_builds and not is_release_job:
+        # A cache-version input alone does not enable Bundler caching.
+        external_cache = _job_has_any_cache_step([s for s in expanded_steps if s is not setup_ruby])
+        bundler_cache = setup_ruby.with_map.get("bundler-cache", "").strip().lower()
+        if bundler_cache != "true" and not external_cache:
+            findings.append(
+                Finding(
+                    rule="missing-ruby-cache",
+                    severity="medium",
+                    file=wf.path,
+                    line=setup_ruby.line,
+                    job=job.job_id,
+                    message=f"Job `{job.job_id}` runs Bundler or Ruby test commands without `ruby/setup-ruby` `bundler-cache: true`.",
+                    fix="Set `bundler-cache: true` on `ruby/setup-ruby` to cache gems using the Gemfile.lock.",
+                )
+            )
+
+    setup_php = next(
+        (s for s in expanded_steps if "shivammathur/setup-php" in s.uses.lower()), None
+    )
+    composer_installs = bool(re.search(r"(?<![\w./-])composer\s+(?:install|update)(?![\w./-])", all_runs))
+    if setup_php is not None and composer_installs and not is_release_job:
+        composer_steps = [s for s in expanded_steps if "ramsey/composer-install" in s.uses.lower()]
+        composer_cache = any(
+            s.with_map.get("ignore-cache", "").strip().lower() not in {"yes", "true", "1"}
+            for s in composer_steps
+        )
+        external_cache = _job_has_any_cache_step([
+            s for s in expanded_steps if s not in composer_steps
+        ])
+        if not external_cache and not composer_cache:
+            findings.append(
+                Finding(
+                    rule="missing-php-cache",
+                    severity="medium",
+                    file=wf.path,
+                    line=setup_php.line,
+                    job=job.job_id,
+                    message=f"Job `{job.job_id}` runs Composer install/update without dependency caching.",
+                    fix="Use `ramsey/composer-install` (caching enabled by default), or cache Composer's cache-files-dir with `actions/cache` keyed on composer.lock.",
                 )
             )
 
@@ -3136,6 +3186,8 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "missing-java-cache": ('medium', 'JVM setup without dependency cache.'),
     "missing-node-cache": ('medium', 'Node package install without actions/setup-node cache.'),
     "missing-paths-filter": ('medium', 'Multi-job PR CI workflow lacks a paths-filter.'),
+    "missing-php-cache": ('medium', 'Composer install/update without dependency caching.'),
+    "missing-ruby-cache": ('medium', 'Ruby tests or dependency install without Bundler cache.'),
     "missing-rust-cache": ('high', 'Cargo build/test without Rust dependency cache.'),
     "missing-timeout-minutes": ('low', 'GitHub job without timeout-minutes.'),
     "missing-uv-cache": ('medium', 'Legacy setup-uv without caching enabled.'),

@@ -548,6 +548,115 @@ jobs:
             for clean_job in ("java-cached", "java-external-cache", "java-word-boundary", "dotnet-cached", "dotnet-external-cache", "java-release"):
                 self.assertFalse(any(job == clean_job and rule in {"missing-java-cache", "missing-dotnet-cache"} for job, rule in pairs), clean_job)
 
+    def test_ruby_and_php_cache_rules_and_boundaries(self) -> None:
+        # Exercise the real repository scanner with cache settings, commands,
+        # and release exemptions rather than invoking implementation details.
+        jobs = {
+            "ruby-install": ["uses: ruby/setup-ruby@v1", "run: bundle install"],
+            "ruby-exec": ["uses: ruby/setup-ruby@v1", "run: bundle exec rspec"],
+            "ruby-rake": ["uses: ruby/setup-ruby@v1", "run: bin/rake test"],
+            "ruby-rspec": ["uses: ruby/setup-ruby@v1", "run: rspec"],
+            "ruby-disabled": [
+                "uses: ruby/setup-ruby@v1\n        with: { bundler-cache: false, cache-version: 2 }",
+                "run: bundle exec rake",
+            ],
+            "ruby-cached": [
+                "uses: ruby/setup-ruby@v1\n        with: { bundler-cache: true }",
+                "run: bundle exec rake",
+            ],
+            "ruby-external-cache": [
+                "uses: ruby/setup-ruby@v1", "uses: actions/cache@v4", "run: bundle install",
+            ],
+            "ruby-version-only": [
+                "uses: ruby/setup-ruby@v1", "run: ruby --version",
+            ],
+            "ruby-word-boundary": [
+                "uses: ruby/setup-ruby@v1", "run: echo bundler rspec-extra rakefile",
+            ],
+            "ruby-release": ["uses: ruby/setup-ruby@v1", "run: bundle install"],
+            "php-install": ["uses: shivammathur/setup-php@v2", "run: composer install"],
+            "php-update": ["uses: shivammathur/setup-php@v2", "run: composer update"],
+            "php-external-cache": [
+                "uses: shivammathur/setup-php@v2", "uses: actions/cache@v4",
+                "run: composer install",
+            ],
+            "php-composer-action": [
+                "uses: shivammathur/setup-php@v2", "uses: ramsey/composer-install@v3",
+                "run: composer install",
+            ],
+            "php-composer-cache-disabled": [
+                "uses: shivammathur/setup-php@v2",
+                "uses: ramsey/composer-install@v3\n        with: { ignore-cache: true }",
+                "run: composer update",
+            ],
+            "php-version-only": [
+                "uses: shivammathur/setup-php@v2", "run: php --version",
+            ],
+            "php-word-boundary": [
+                "uses: shivammathur/setup-php@v2", "run: echo composer installers",
+            ],
+            "php-release": ["uses: shivammathur/setup-php@v2", "run: composer install"],
+        }
+        expected = {
+            ("ruby-install", "missing-ruby-cache"),
+            ("ruby-exec", "missing-ruby-cache"),
+            ("ruby-rake", "missing-ruby-cache"),
+            ("ruby-rspec", "missing-ruby-cache"),
+            ("ruby-disabled", "missing-ruby-cache"),
+            ("php-install", "missing-php-cache"),
+            ("php-update", "missing-php-cache"),
+            ("php-composer-cache-disabled", "missing-php-cache"),
+        }
+        workflow = "name: Ruby and PHP CI\non: [push, pull_request]\njobs:\n"
+        for job_name, steps in jobs.items():
+            workflow += f"  {job_name}:\n    runs-on: ubuntu-latest\n    steps:\n"
+            workflow += "".join(f"      - {step}\n" for step in steps)
+        rules = {"missing-ruby-cache", "missing-php-cache"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(workflow, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                audit_ci.main([str(root), "--json"])
+            findings = json.loads(buf.getvalue())["findings"]
+            self.assertEqual(
+                {(f["job"], f["rule"]) for f in findings if f["rule"] in rules},
+                expected,
+            )
+            self.assertTrue(all(f["severity"] == "medium" and f["line"] > 0
+                                for f in findings if f["rule"] in rules))
+            # The history heuristic treats these exactly like the other
+            # missing-cache findings even without hosted telemetry.
+            opportunities = ci_history._build_impact_ranked_opportunities(
+                repo_root=root, runs_count=1, cancelled_minutes=0,
+                flaky_jobs=[], shard_imbalance=[], job_stats={},
+                step_durations_by_job={},
+            )
+            cache_items = [item for item in opportunities if item["rule"] in rules]
+            self.assertEqual(len(cache_items), len(expected))
+            self.assertTrue(all(item["est_minutes_saved_per_pr"] == 1.0
+                                and item["basis"] == "heuristic_estimate"
+                                for item in cache_items))
+        self.assertTrue(rules <= set(greenlight._CI_RULE_WEIGHTS))
+        self.assertTrue(rules <= set(audit_ci.RULE_CATALOG))
+
+    def test_ruby_and_php_setup_actions_count_as_ci_work(self) -> None:
+        for action in ("ruby/setup-ruby@v1", "shivammathur/setup-php@v2"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                wf_dir = root / ".github" / "workflows"
+                wf_dir.mkdir(parents=True)
+                (wf_dir / "ci.yml").write_text(
+                    "on: pull_request\njobs:\n  check:\n    runs-on: ubuntu-latest\n"
+                    f"    steps:\n      - uses: {action}\n",
+                    encoding="utf-8",
+                )
+                self.assertIn("missing-concurrency", {
+                    f["rule"] for f in audit_ci.audit_repo(root)["findings"]
+                })
+
     def test_broken_workflow_triggers_all_expected_rules(self) -> None:
         broken_yaml = """\
 name: Broken CI

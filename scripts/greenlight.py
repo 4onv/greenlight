@@ -85,6 +85,7 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "dockerfile-missing-cache-mount": (2.0, 4.0, 0.5),
     "dockerfile-apt-no-install-recommends": (2.0, 4.0, 0.5),
     "dockerfile-pip-without-no-cache-dir": (2.0, 4.0, 0.4),
+    "checkout-full-history-in-pr": (2.0, 5.0, 0.4),
 }
 
 _SEVERITY_DEFAULTS: dict[str, tuple[float, float, float]] = {

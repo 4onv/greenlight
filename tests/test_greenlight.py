@@ -817,6 +817,96 @@ jobs:
             self.assertNotIn(("vitest-healthy-heap", "matrix-missing-fail-fast-false"), pairs)
             self.assertNotIn(("non-test-matrix", "matrix-missing-fail-fast-false"), pairs)
 
+    def test_checkout_full_history_in_pr_rule(self) -> None:
+        ci_yaml = """\
+name: Checkout full history CI
+on: [push, pull_request]
+jobs:
+  full-history-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+  shallow-default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pytest -q
+  depth-one:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - run: pytest -q
+  git-diff-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: git diff --name-only HEAD~1
+      - run: pytest -q
+  turbo-affected-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: turbo run test --affected
+  verify-integrity-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: python scripts/verify_integrity.py
+      - run: pytest -q
+  frontend-build-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: npm run build
+"""
+        release_yaml = """\
+name: Release
+on:
+  push:
+    tags: ['v*']
+jobs:
+  release-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(ci_yaml, encoding="utf-8")
+            (wf_dir / "release.yml").write_text(release_yaml, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                audit_ci.main([str(root), "--json"])
+            data = json.loads(buf.getvalue())
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+            self.assertIn(("full-history-test", "checkout-full-history-in-pr"), pairs)
+            self.assertIn(("frontend-build-full", "checkout-full-history-in-pr"), pairs)
+            flagged = [f for f in data["findings"] if f["rule"] == "checkout-full-history-in-pr"]
+            self.assertTrue(all(f["severity"] == "low" for f in flagged))
+            for clean in (
+                "shallow-default",
+                "depth-one",
+                "git-diff-job",
+                "turbo-affected-job",
+                "verify-integrity-job",
+                "release-test",
+            ):
+                self.assertFalse(
+                    any(job == clean and rule == "checkout-full-history-in-pr" for job, rule in pairs),
+                    clean,
+                )
+
 
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:
@@ -2009,6 +2099,91 @@ jobs:
             self.assertNotIn((".github/workflows/nextjs_like.yml", "missing-paths-filter"), rules_by_file)
             self.assertIn((".github/workflows/legacy_uv.yml", "missing-uv-cache"), rules_by_file)
 
+    def test_bitbucket_pipelines_audits_steps_and_repo_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "bitbucket-pipelines.yml"
+            config.write_text(
+                """\
+pipelines:
+  default:
+    - parallel:
+        - step:
+            name: JS tests
+            caches: []
+            script:
+              - npm ci
+              - npm test || true
+        - step:
+            name: Go tests
+            script:
+              - |
+                go test -count=1 ./...
+                pytest; true
+        - step:
+            name: Cached build
+            caches: [node]
+            max-time: 10
+            script:
+              - npm run build
+        - step:
+            name: "pytest || true"
+            script:
+              - echo done
+              - pipe: vendor/example:1.0
+                variables:
+                  DESCRIPTION: "pytest || true"
+""",
+                encoding="utf-8",
+            )
+            data = audit_ci.audit_repo(root)
+            self.assertIn("bitbucket-pipelines.yml", data["workflows_scanned"])
+            findings = data["findings"]
+            self.assertEqual(
+                {(f["rule"], f["job"], f["severity"]) for f in findings},
+                {
+                    ("bitbucket-missing-cache", "JS tests", "medium"),
+                    ("bitbucket-missing-max-time", "JS tests", "low"),
+                    ("ci-masked-failure", "JS tests", "high"),
+                    ("bitbucket-missing-cache", "Go tests", "medium"),
+                    ("bitbucket-missing-max-time", "Go tests", "low"),
+                    ("ci-masked-failure", "Go tests", "high"),
+                    ("go-test-count-1", "Go tests", "high"),
+                },
+            )
+            self.assertEqual({f["file"] for f in findings}, {"bitbucket-pipelines.yml"})
+            self.assertTrue(all(f["line"] > 0 for f in findings))
+            self.assertIn("/bitbucket-pipelines.yml", greenlight._SPARSE_CHECKOUT_PATTERNS)
+            for rule in ("bitbucket-missing-cache", "bitbucket-missing-max-time"):
+                self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+    def test_bitbucket_pipelines_honors_local_and_global_limits(self) -> None:
+        clean = """\
+options:
+  max-time: 20
+pipelines:
+  default:
+    - step:
+        name: Node
+        caches:
+          - node
+        script:
+          - npm ci
+          - npm test
+    - step:
+        name: Build
+        max-time: 10
+        caches: [node]
+        script: ["npm run build"]
+    - step:
+        name: Go
+        caches:
+          - go
+        script:
+          - go test ./... # go test -count=1
+"""
+        self.assertEqual(audit_ci.audit_bitbucket_pipelines("bitbucket-pipelines.yml", clean), [])
+
     def test_merge_group_timeout_masked_failure_eol_dockerfile_and_gitlab(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2118,6 +2293,94 @@ e2e:
             )
             self.assertIn("--testmon", stack_data["baseline_commands"]["python"]["affected_pr"])
             self.assertIn("turbo run test --affected", stack_data["baseline_commands"]["typescript-js"]["affected_pr"])
+
+
+class CircleCiAuditTests(unittest.TestCase):
+    MESSY = """\
+version: 2.1
+jobs:
+  test:
+    docker:
+      - image: cimg/node:latest
+    steps:
+      - checkout
+      - run: npm ci
+      - run: npm test || true
+workflows:
+  ci:
+    jobs:
+      - test
+"""
+
+    CLEAN = """\
+version: 2.1
+jobs:
+  test:
+    docker:
+      - image: cimg/node:20.11
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - deps-{{ checksum "package-lock.json" }}
+      - run: npm ci
+      - save_cache:
+          key: deps-{{ checksum "package-lock.json" }}
+          paths:
+            - node_modules
+      - run:
+          name: Tests
+          command: npm test
+          no_output_timeout: 5m
+workflows:
+  ci:
+    jobs:
+      - test
+"""
+
+    def test_messy_circleci_config(self) -> None:
+        findings = audit_ci.audit_circleci(".circleci/config.yml", self.MESSY)
+        rules = {f.rule for f in findings}
+        self.assertTrue(
+            {
+                "circleci-missing-cache",
+                "ci-masked-failure",
+                "circleci-missing-no-output-timeout",
+                "circleci-floating-docker-image",
+            }.issubset(rules),
+            f"Missing CircleCI rules: {rules}",
+        )
+
+    def test_clean_circleci_config(self) -> None:
+        findings = audit_ci.audit_circleci(".circleci/config.yml", self.CLEAN)
+        self.assertEqual(findings, [])
+
+    def test_circleci_discovery_classify_and_detect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cc_dir = root / ".circleci"
+            cc_dir.mkdir()
+            (cc_dir / "config.yml").write_text(self.MESSY, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            self.assertEqual(data["circleci_scanned"], [".circleci/config.yml"])
+            self.assertIn(".circleci/config.yml", data["workflows_scanned"])
+            self.assertTrue(
+                any(f["rule"] == "circleci-missing-cache" for f in data["findings"])
+            )
+
+            stack_data = detect_stack.detect_repo(root)
+            self.assertIn(".circleci/config.yml", stack_data["circleci"])
+            self.assertIn(".circleci/config.yml", stack_data["ci_workflows"])
+
+        self.assertEqual(guardrail_hook.classify_file(".circleci/config.yml"), "workflow")
+        self.assertIn("/.circleci/**", greenlight._SPARSE_CHECKOUT_PATTERNS)
+        for rule in (
+            "circleci-missing-cache",
+            "circleci-missing-no-output-timeout",
+            "circleci-floating-docker-image",
+        ):
+            self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
 
 
 class CiHistoryTests(unittest.TestCase):
@@ -4145,6 +4408,40 @@ class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
                     [(rule, 2) for rule in expected],
                 )
 
+    def test_dockerfile_apk_and_pip_cache_layers(self) -> None:
+        apk_rule = "dockerfile-apk-without-no-cache"
+        pip_rule = "dockerfile-pip-without-no-cache-dir"
+        cases = [
+            ("FROM alpine:3.20\nRUN apk add curl", [(apk_rule, 2)]),
+            ("FROM alpine:3.20\nRUN apk add --no-cache curl", []),
+            ("FROM alpine:3.20\nRUN apk add curl && rm -rf /var/cache/apk/*", []),
+            ("FROM alpine:3.20\nRUN --mount=type=cache,target=/var/cache/apk apk add curl", []),
+            ("FROM alpine:3.20\nRUN echo ok # apk add curl", []),
+            ("FROM python:3.12-slim\nRUN pip install -r requirements.txt", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip3 install requests", [(pip_rule, 2)]),
+            ("FROM python:3.12-slim\nRUN pip install --no-cache-dir requests", []),
+            (
+                "FROM python:3.12-slim\nRUN --mount=type=cache,target=/root/.cache/pip pip install requests",
+                [],
+            ),
+            ("FROM python:3.12-slim\nENV PIP_NO_CACHE_DIR=1\nRUN pip install requests", []),
+            (
+                "FROM python:3.12-slim AS builder\n"
+                "ENV PIP_NO_CACHE_DIR=1\n"
+                "RUN pip install requests\n"
+                "FROM python:3.12-slim AS runtime\n"
+                "RUN pip install flask",
+                [(pip_rule, 5)],
+            ),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                findings = audit_ci.audit_dockerfile("Dockerfile", content, has_dockerignore=True)
+                self.assertCountEqual(
+                    [(f.rule, f.line) for f in findings if f.rule in {apk_rule, pip_rule}],
+                    expected,
+                )
+
     def test_dockerfile_missing_cache_mount_recommends_per_service_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -5197,6 +5494,72 @@ class GoogleTestFiles(unittest.TestCase):
         self.assertIn("weakened assertions", edit("EXPECT_TRUE(ok);", "ASSERT_EQ(1, total);"))
 
 
+class DartTestFiles(unittest.TestCase):
+    NAME = "test/cart_test.dart"
+    CODE = (
+        "group('cart', () {\n"
+        "  test('price', () { expect(total, equals(3)); }, skip: true);\n"
+        "  testWidgets('view', (tester) async {\n"
+        "    await Future.delayed(Duration(seconds: 1));\n"
+        "    expect(find.text('cart'), findsOneWidget);\n"
+        "    await expectLater(load(), throwsA(isA<Error>()));\n"
+        "  }, skip: 'offline');\n"
+        "},\n"
+        'skip: "later");\n'
+    )
+
+    def edit(self, new: str, old: str = "") -> str:
+        return guardrail_hook.check_payload({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": self.NAME, "old_string": old, "new_string": new},
+        }) or ""
+
+    def test_audit_and_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.dart").write_text(self.CODE, encoding="utf-8")
+            (root / "cart.dart").write_text(self.CODE, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["dart"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(2, "skipped-test"), (4, "fixed-sleep"), (7, "skipped-test"), (9, "skipped-test")],
+        )
+        kind, metrics = verify_integrity.measure_text(self.NAME, self.CODE)
+        self.assertEqual(kind, "test")
+        self.assertEqual(tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips")),
+                         (2, 3, 3, 3))
+        self.assertIsNone(verify_integrity.measure_text("cart.dart", self.CODE))
+
+    def test_hook_blocks_skips_waits_and_weaker_edits(self) -> None:
+        for code in ("test('x', () {}, skip: true);", "group('g', () {}, skip: 'later');",
+                     "testWidgets('x', (tester) {}, skip: 'later');", "await Future.delayed(delay);"):
+            with self.subTest(code=code):
+                self.assertTrue(self.edit(code))
+        self.assertIn("deleted tests", self.edit("", "testWidgets('x', (tester) {});"))
+        self.assertIn("deleted assertions", self.edit("", "await expectLater(f, throwsA(e));"))
+        self.assertIn("weakened assertions", self.edit("expect(x, anything);", "expect(x, equals(1));"))
+
+    def test_ignore_comments_strings_and_unrelated_skips(self) -> None:
+        code = (
+            "// test('x', () {}, skip: true);\n"
+            "/* nested /* comment */ expect(x, equals(1)); Future.delayed(d); */\n"
+            "final sample = r'''\n"
+            "testWidgets('demo', (tester) { expect(x, findsOneWidget); }, skip: true);\n"
+            "Future.delayed(d);''';\n"
+            "test('expect(x, equals(2))', () { load(skip: true); }, skip: false);\n"
+        )
+        self.assertEqual(self.edit(code), "")
+        _, metrics = verify_integrity.measure_text(self.NAME, code)
+        self.assertEqual(tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips")),
+                         (1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cart_test.dart"
+            path.write_text(code, encoding="utf-8")
+            self.assertEqual(audit_tests.audit_tests(path)["findings"], [])
+
+
 class CSharpTestFiles(unittest.TestCase):
     FIXTURES = {
         "CartTests.cs": (
@@ -5289,6 +5652,73 @@ class CSharpTestFiles(unittest.TestCase):
         _, metrics = verify_integrity.measure_text("CartTests.cs", code)
         for key in ("tests", "assertions", "strict_assertions", "skips"):
             self.assertEqual(metrics[key], 0)
+
+
+class ExUnitTestFiles(unittest.TestCase):
+    CODE = """
+    @moduletag :skip
+    @tag :skip
+    @tag skip: "offline"
+    test "assert #1" do
+      Process.sleep(20)
+      :timer.sleep(10)
+      assert ok
+      refute failed
+      assert x == 1
+      refute x != 1
+      assert name =~ "abc"
+      assert_raise RuntimeError, fn -> fail() end
+      assert_receive :ok
+      assert_received :done
+    end
+    """
+    EXAMPLES = """
+    # test "ignored" do
+    # @tag :skip
+    # assert x == 1
+    # Process.sleep(20)
+    x = "assert x == 1" # :timer.sleep(10)
+    """
+
+    def test_audit_exunit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.exs").write_text(self.CODE + self.EXAMPLES, encoding="utf-8")
+            (root / "test_helper.exs").write_text(self.CODE, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["elixir"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(2, "skipped-test"), (3, "skipped-test"), (4, "skipped-test"),
+             (6, "fixed-sleep"), (7, "fixed-sleep")],
+        )
+        self.assertIn("**/*_test.exs", greenlight._SPARSE_CHECKOUT_PATTERNS)
+
+    def test_exunit_metrics(self) -> None:
+        kind, metrics = verify_integrity.measure_text("cart_test.exs", self.CODE + self.EXAMPLES)
+        self.assertEqual(kind, "test")
+        self.assertEqual(metrics["tests"], 1)
+        self.assertEqual(metrics["skips"], 3)
+        self.assertEqual(metrics["assertions"], 8)
+        self.assertEqual(metrics["strict_assertions"], 6)
+        self.assertIsNone(verify_integrity.measure_text("test_helper.exs", self.CODE))
+
+    def test_hook_checks_exunit_edits(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_test.exs", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in ("@tag :skip", "@moduletag :skip", '@tag skip: "slow"', "Process.sleep(1)", ":timer.sleep(2)"):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertFalse(edit(self.EXAMPLES))
+        self.assertFalse(edit("", self.EXAMPLES))
+        self.assertIn("deleted tests", edit("", 'test "cart" do'))
+        self.assertIn("deleted assertions", edit("", "refute failed"))
+        self.assertIn("weakened assertions", edit("assert x", "assert x == 1"))
 
 
 class PhpTestFiles(unittest.TestCase):

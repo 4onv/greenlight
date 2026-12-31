@@ -2,7 +2,7 @@
 """Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
-  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP, Ruby):
+  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP, Dart, Elixir, Ruby):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
        `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
@@ -53,7 +53,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS, C#, C++ or PHP test edit."""
+    """Load shared test helpers on the first JS/TS, C#, C++, Dart, PHP or Elixir test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -124,7 +124,9 @@ def classify_file(file_path: str) -> str | None:
         or name.endswith(("Test.cs", "Tests.cs"))
         or (name.endswith((".cc", ".cpp")) and name.endswith(_audit_tests().CPP_TEST_SUFFIXES))
         or RUST_TEST_NAME_RE.match(name)
+        or name.endswith("_test.exs")
         or PHP_TEST_RE.match(name)
+        or name.endswith("_test.dart")
         or RUBY_TEST_RE.match(name)
     ):
         return "test"
@@ -134,7 +136,10 @@ def classify_file(file_path: str) -> str | None:
     if (
         ("/.github/workflows/" in low_norm or low_norm.startswith(".github/workflows/"))
         and path.suffix.lower() in {".yml", ".yaml"}
-    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"}:
+    ) or name.lower() in {".gitlab-ci.yml", ".gitlab-ci.yaml"} or (
+        ("/.circleci/" in low_norm or low_norm.startswith(".circleci/"))
+        and low_name in {"config.yml", "config.yaml"}
+    ):
         return "workflow"
 
     if RUNNER_CONFIG_RE.match(name):
@@ -206,11 +211,6 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("->only(", re.compile(r"->only\s*\(")),
     ("sleep(", re.compile(r"(?<![\w$>:-])\\?sleep\s*\(")),
     ("usleep(", re.compile(r"(?<![\w$>:-])\\?usleep\s*\(")),
-    # RSpec / Minitest skips, focus, and fixed sleeps
-    ("xit/xdescribe/xcontext", re.compile(r"\b(?:xit|xdescribe|xcontext)\b")),
-    ("skip/pending", re.compile(r"(?<![\w.])(?:skip|pending)(?=\s|\(|$)", re.M)),
-    ("fit/fdescribe/fcontext", re.compile(r"\b(?:fit|fdescribe|fcontext)\b")),
-    ("focus: true", re.compile(r"\bfocus:\s*true\b")),
     # Vacuous assertions & early bare return in tests
     ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
     ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
@@ -264,6 +264,8 @@ CLOSE_TO_DIGITS_RE = re.compile(
 
 # Multi-language assertion, STRICT assertion, & test-definition counters
 ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(r"\bexpect(?:Later)?\s*\("),
+    "elixir": re.compile(r"\b(?:assert_raise|(?:assert|refute)(?:_received?)?)\b"),
     "py": re.compile(
         r"(?:^\s*assert\b|\bself\.assert[A-Z]\w*\s*\(|\bpytest\.raises\s*\(|\bpytest\.warns\s*\(|\bexpect\s*\()",
     ),
@@ -293,6 +295,14 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(
+        r"\b(?:equals|same|throwsA|findsNWidgets)\s*\(|"
+        r"\b(?:findsOneWidget|findsNothing|findsWidgets|isTrue|isFalse|isNull|isNotNull)\b"
+    ),
+    "elixir": re.compile(
+        r"\b(?:assert_raise|(?:assert|refute)_received?)\b"
+        r"|\b(?:assert|refute)\b[^;]*?(?:==|!=|=~)"
+    ),
     "py": re.compile(
         r"(?:^\s*assert\b[^\n]*(?:==|!=|<=|>=|<|>|\bin\b|\bis\b)|\bself\.assert(?:Equal|NotEqual|AlmostEqual|In|NotIn|Raises|DictEqual|ListEqual|CountEqual|Regex)\s*\(|\bpytest\.raises\s*\()",
     ),
@@ -329,6 +339,8 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(r"\b(?:testWidgets|test)\s*\("),
+    "elixir": re.compile(r'^\s*test\s+""(?:\s*,.*?)?\s+do\b'),
     "py": re.compile(r"^\s*(?:async\s+)?def\s+test_\w+\s*\("),
     "js": re.compile(r"(?:^|[;{])\s*(?:await\s+)?(?:(?:\bt\.)?test|it)\s*\("),
     "go": re.compile(r"^\s*func\s+Test\w*\s*\("),
@@ -368,6 +380,10 @@ def _lang_for_test_file(file_path: str) -> str:
         return "cpp"
     if low.endswith(".rs"):
         return "rs"
+    if low.endswith(".dart"):
+        return "dart"
+    if low.endswith(".exs"):
+        return "elixir"
     if low.endswith(".php"):
         return "php"
     if low.endswith(".rb"):
@@ -1147,7 +1163,7 @@ def _analyze_file_edits(
     ``full_text`` is the whole file after the edit, when it can be read: it tells a local
     `fit` helper or a `node:test` file from Jasmine/Jest focus.
     """
-    is_hash = file_path.lower().endswith((".py", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".rb"))
+    is_hash = file_path.lower().endswith((".py", ".exs", ".rb", ".yml", ".yaml", ".toml", ".ini", ".cfg"))
     hits: list[str] = []
 
     def add_hit(label: str) -> None:
@@ -1181,7 +1197,11 @@ def _analyze_file_edits(
         has_old_context = False
         js = _audit_tests() if lang == "js" else None
         c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb"} else None
-        if c_family is not None:
+        if lang == "elixir":
+            exunit = _audit_tests()
+            skip_re, sleep_re = exunit.EXUNIT_SKIP_RE, exunit.EXUNIT_SLEEP_RE
+            skip_label = "ExUnit skip tag"
+        elif c_family is not None:
             if lang == "cpp":
                 skip_re, sleep_re = c_family.CPP_SKIP_RE, c_family.CPP_SLEEP_RE
                 skip_label = "GoogleTest skip or disabled test"
@@ -1207,6 +1227,14 @@ def _analyze_file_edits(
                 new_code = js._strip_c_style_comments(new_s, blank_strings=True)
                 if any(js.JS_CYPRESS_WAIT_RE.search(line) for line in _added_lines(old_code, new_code)):
                     add_hit("cy.wait(")
+            if lang == "dart":
+                dart = _audit_tests()
+                old_s = dart._strip_c_style_comments(old_s, blank_strings=True, dart=True)
+                new_s = dart._strip_c_style_comments(new_s, blank_strings=True, dart=True)
+                if len(dart.dart_skip_offsets(new_s)) > len(dart.dart_skip_offsets(old_s)):
+                    add_hit("Dart test or group skip")
+                if len(dart.DART_SLEEP_RE.findall(new_s)) > len(dart.DART_SLEEP_RE.findall(old_s)):
+                    add_hit("Future.delayed(")
             if c_family is not None:
                 old_s = c_family._strip_c_style_comments(
                     old_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php", ruby=lang == "rb"
@@ -1214,11 +1242,17 @@ def _analyze_file_edits(
                 new_s = c_family._strip_c_style_comments(
                     new_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php", ruby=lang == "rb"
                 )
+            elif lang == "elixir":
+                old_s = exunit._elixir_code(old_s)
+                new_s = exunit._elixir_code(new_s)
+            if c_family is not None or lang == "elixir":
                 # Compare whole snippets so wrapped attributes and macros keep their context.
                 if Counter(skip_re.findall(new_s)) - Counter(skip_re.findall(old_s)):
                     add_hit(skip_label)
                 for wait in Counter(sleep_re.findall(new_s)) - Counter(sleep_re.findall(old_s)):
                     add_hit(wait)
+                if lang == "rb" and Counter(c_family.RUBY_ONLY_RE.findall(new_s)) - Counter(c_family.RUBY_ONLY_RE.findall(old_s)):
+                    add_hit("Ruby focused test")
             if lang == "py":
                 python = _audit_tests()
                 added = _added_lines(python._python_code(old_s), python._python_code(new_s))

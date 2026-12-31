@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -2395,6 +2396,42 @@ def _join_dockerfile_continuations(text: str) -> list[tuple[int, str]]:
     return out
 
 
+def _docker_apt_risks(inst: str) -> tuple[bool, bool]:
+    """Return whether any install pulls recommends and whether its lists persist."""
+    if "apt-get" not in inst:
+        return False, False
+    lexer = shlex.shlex(inst, posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)[1:]  # Skip RUN.
+    except ValueError:
+        return False, False  # Incomplete shell quoting.
+
+    cached = recommends = lists = False
+    command: list[str] = []
+    for token in tokens + [";"]:
+        if not command and token.startswith("--mount="):
+            options = token[len("--mount="):].split(",")
+            if "type=cache" in options and any(
+                re.fullmatch(r"(?:target|dst|destination)=/var/lib/apt/lists/?", opt)
+                for opt in options
+            ):
+                cached = True
+            continue
+        if not command and re.match(r"(?:--[a-z-]+|[A-Za-z_][A-Za-z0-9_]*)=", token):
+            continue  # RUN flags and environment assignments.
+        if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+            command.append(token)
+            continue
+        if command and command[0] == "apt-get" and "install" in command:
+            recommends |= "--no-install-recommends" not in command
+            lists = True
+        elif command and command[0] == "rm" and "/var/lib/apt/lists/*" in command:
+            lists = False
+        command = []
+    return recommends, lists and not cached
+
+
 def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> list[Finding]:
     findings: list[Finding] = []
     instructions = _join_dockerfile_continuations(text)
@@ -2421,6 +2458,31 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
             continue
 
         if upper_head == "RUN":
+            recommends, lists = _docker_apt_risks(inst)
+            if recommends:
+                findings.append(
+                    Finding(
+                        rule="dockerfile-apt-no-install-recommends",
+                        severity="low",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="`apt-get install` can pull recommended packages into the image.",
+                        fix="Use `apt-get install --no-install-recommends` and list any required extras explicitly.",
+                    )
+                )
+            if lists:
+                findings.append(
+                    Finding(
+                        rule="dockerfile-apt-lists-not-cleaned",
+                        severity="medium",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="APT package indexes can remain in this image layer.",
+                        fix="Append `&& rm -rf /var/lib/apt/lists/*` to the same RUN or mount `--mount=type=cache,target=/var/lib/apt/lists,sharing=locked`.",
+                    )
+                )
             if (
                 broad_copy_line is not None
                 and not reported_copy_before_deps

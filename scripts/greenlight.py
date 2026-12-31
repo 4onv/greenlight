@@ -76,11 +76,13 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "merge-group-cancel-in-progress": (6.0, 10.0, 0.5),
     "merge-group-paths-filter-guard": (6.0, 10.0, 0.5),
     "dockerfile-missing-dockerignore": (5.0, 8.0, 0.6),
+    "dockerfile-apt-lists-not-cleaned": (5.0, 8.0, 0.6),
     "missing-timeout-minutes": (2.0, 5.0, 0.1),
     "gitlab-missing-timeout": (2.0, 5.0, 0.1),
     "missing-bun-cache": (2.0, 4.0, 0.3),
     "outdated-eol-action": (2.0, 5.0, 0.1),
     "dockerfile-missing-cache-mount": (2.0, 4.0, 0.5),
+    "dockerfile-apt-no-install-recommends": (2.0, 4.0, 0.5),
 }
 
 _SEVERITY_DEFAULTS: dict[str, tuple[float, float, float]] = {

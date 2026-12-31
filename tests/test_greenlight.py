@@ -4080,6 +4080,33 @@ class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
                     parsed = json.loads(out_buf.getvalue())
                     self.assertIn(expected, parsed["hookSpecificOutput"]["additionalContext"])
 
+    def test_dockerfile_apt_layers(self) -> None:
+        recommends = "dockerfile-apt-no-install-recommends"
+        lists = "dockerfile-apt-lists-not-cleaned"
+        install = "apt-get install -y --no-install-recommends curl"
+        cleanup = "rm -rf /var/lib/apt/lists/*"
+        cases = [
+            (f"RUN apt-get install -y curl && {cleanup}", {recommends}),
+            (f"RUN {install}\nRUN {cleanup}", {lists}),
+            (f"RUN apt-get update && \\\n# packages\n {install} && \\\n {cleanup}", set()),
+            (f"RUN --mount=type=cache,target=/var/lib/apt/lists {install}", set()),
+            (f"RUN --mount=type=cache,target=/var/cache/apt {install}", {lists}),
+            (f"RUN apt-get install curl # --no-install-recommends && {cleanup}", {recommends, lists}),
+            ("RUN echo ok # apt-get install curl", set()),
+            ("RUN echo apt-get install curl", set()),
+            (f"RUN --network=default DEBIAN_FRONTEND=noninteractive {install}", {lists}),
+            (f"RUN {install} && apt-get install git && {cleanup}", {recommends}),
+        ]
+        for instruction, expected in cases:
+            with self.subTest(instruction=instruction):
+                findings = audit_ci.audit_dockerfile(
+                    "Dockerfile", "FROM debian\n" + instruction, has_dockerignore=True
+                )
+                self.assertCountEqual(
+                    [(f.rule, f.line) for f in findings if f.rule.startswith("dockerfile-apt-")],
+                    [(rule, 2) for rule in expected],
+                )
+
     def test_dockerfile_missing_cache_mount_recommends_per_service_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -6169,6 +6169,89 @@ class ScalaTestFiles(unittest.TestCase):
             [(4, "skipped-test")],
         )
 
+
+class SwiftTestFiles(unittest.TestCase):
+    CODE = (
+        "final class CartTests: XCTestCase {\n"
+        "  func testTotal() {\n"
+        "    Thread.sleep(forTimeInterval: 1)\n"
+        "    XCTAssertEqual(total, 3)\n"
+        "    XCTAssertTrue(ok)\n"
+        "  }\n"
+        "  func testSkip() throws {\n"
+        "    throw XCTSkip(\"flaky\")\n"
+        "  }\n"
+        "}\n"
+        "struct CartTesting {\n"
+        "  @Test func totals() {\n"
+        "    #expect(total == 3)\n"
+        "    #expect(ok)\n"
+        "  }\n"
+        "  @Test(.disabled(\"later\")) func later() {}\n"
+        "}\n"
+    )
+    EXAMPLES = (
+        "// Thread.sleep(9); XCTSkip(\"no\")\n"
+        "/* Task.sleep(9) */\n"
+        "let s = \"usleep(9); XCTSkip\"\n"
+        "let t = \"x\"; XCTSkip(\"real\")\n"
+    )
+
+    def test_audit_swift_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartTests.swift").write_text(self.CODE, encoding="utf-8")
+            (root / "Cart.swift").write_text("Thread.sleep(1)", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["swift"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(3, "fixed-sleep"), (8, "skipped-test"), (16, "skipped-test")],
+        )
+
+    def test_integrity_counts_definitions_assertions_and_skips(self) -> None:
+        for pattern in ("**/*Test.swift", "**/*Tests.swift"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("CartTests.swift")), "swift")
+        self.assertEqual(guardrail_hook.classify_file("CartTest.swift"), "test")
+        kind, metrics = verify_integrity.measure_text("CartTests.swift", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (4, 4, 2, 2, 0))
+        self.assertIsNone(verify_integrity.measure_text("Cart.swift", self.CODE))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartTests.swift", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            'throw XCTSkip("flaky")', '@Test(.disabled("later")) func later() {}',
+            "Thread.sleep(forTimeInterval: 1)", "try await Task.sleep(nanoseconds: 1)",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "func testTotal() {\n}"))
+        self.assertIn(
+            "weakened assertions",
+            edit("XCTAssertTrue(ok)", "XCTAssertEqual(total, 3)"),
+        )
+
+    def test_ignore_comments_and_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartTests.swift"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(4, "skipped-test")],
+        )
+
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):
     """`fit(` and `{ only|skip|todo }` only count where they focus or skip a test.
 

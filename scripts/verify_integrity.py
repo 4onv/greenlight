@@ -235,7 +235,7 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
         cleaned = audit_tests._elixir_code(text)
     else:
         cleaned = audit_tests._strip_c_style_comments(
-            text, blank_strings=lang in {"cs", "cpp", "php", "dart", "rb"},
+            text, blank_strings=lang in {"cs", "cpp", "php", "dart", "rb", "swift"},
             cpp=lang == "cpp", php=lang == "php", dart=lang == "dart", ruby=lang == "rb",
         )
     assert_re = guardrail_hook.ASSERTION_PATTERNS[lang]
@@ -266,6 +266,8 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
         only = len(audit_tests.RUBY_ONLY_RE.findall(cleaned))
     if lang == "scala":
         skips = len(audit_tests.SCALA_SKIP_RE.findall(cleaned))
+    if lang == "swift":
+        skips = len(audit_tests.SWIFT_SKIP_RE.findall(cleaned))
 
     focus_names = audit_tests.js_focus_names(cleaned, precleaned=True) if lang == "js" else frozenset()
 

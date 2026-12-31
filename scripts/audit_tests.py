@@ -71,6 +71,7 @@ JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 PHP_TEST_RE = re.compile(r"^.+Test\.php$")
 RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
 SCALA_TEST_RE = re.compile(r"^.+?(?:Spec|Test|Suite)\.scala$")
+SWIFT_TEST_RE = re.compile(r"^.+?Tests?\.swift$")
 
 REGISTRY_IDENT_RE = re.compile(
     r"(?:registr(?:y|ies)|tools?|actions?|apps?|tables?|columns?|components?|routes?|endpoints?)",
@@ -170,6 +171,10 @@ RUBY_SLEEP_RE = re.compile(r"(?<![\w.])(?:Kernel\.)?sleep\s*\(|(?<![\w.])sleep\s
 SCALA_SKIP_RE = re.compile(r"\bignore\s*\(|\bignore\s+in\b|\bignore\s*\{|\.ignore\b|@Ignore\b")
 SCALA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
 
+# XCTest XCTSkip / XCTSkipUnless and Swift Testing @Test(.disabled(...)).
+SWIFT_SKIP_RE = re.compile(r"\bXCTSkip(?:Unless|If)?\s*\(|@Test\s*\([^)]*\.disabled\b")
+SWIFT_SLEEP_RE = re.compile(r"\b(?:Thread|Task)\.sleep\s*\(|(?<![\w.])usleep\s*\(")
+
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
     r"\b(?:time\.sleep|asyncio\.sleep|wait_for_timeout)\s*\("
@@ -196,7 +201,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby', 'scala') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir', 'ruby', 'scala', 'swift') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -220,6 +225,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "ruby"
     if SCALA_TEST_RE.match(name):
         return "scala"
+    if SWIFT_TEST_RE.match(name):
+        return "swift"
     if path.suffix == ".rs":
         try:
             rel_parts = path.relative_to(root).parts if root is not None else path.parts
@@ -1251,6 +1258,30 @@ def _audit_scala_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _audit_swift_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True)
+    findings: list[Finding] = []
+    rules = (
+        (
+            SWIFT_SLEEP_RE, "fixed-sleep", "high",
+            "Fixed wait in a Swift test (`Thread.sleep` / `Task.sleep` / `usleep`).",
+            "Wait for a condition (expectations, confirmation) or inject a clock instead of sleeping.",
+        ),
+        (
+            SWIFT_SKIP_RE, "skipped-test", "info",
+            "Skipped Swift test (`XCTSkip` / `@Test(.disabled)`).",
+            "Check why this test is skipped and restore coverage when possible.",
+        ),
+    )
+    for pattern, rule, severity, message, fix in rules:
+        line, offset = 1, 0
+        for match in pattern.finditer(cleaned):
+            line += cleaned.count("\n", offset, match.start())
+            offset = match.start()
+            findings.append(Finding(rule, severity, rel_path, line, message, fix))
+    return findings
+
+
 def _collect_test_files(target: Path) -> tuple[Path, list[tuple[Path, str]]]:
     if target.is_file():
         root = target.parent.resolve()
@@ -1318,7 +1349,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0, "scala": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0, "ruby": 0, "scala": 0, "swift": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1357,6 +1388,8 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_php_file(rel, text))
         elif stack == "scala":
             findings.extend(_audit_scala_file(rel, text))
+        elif stack == "swift":
+            findings.extend(_audit_swift_file(rel, text))
         elif stack == "ruby":
             findings.extend(_audit_ruby_file(rel, text))
 

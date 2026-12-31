@@ -162,6 +162,8 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*Spec.scala",
     "**/*Test.scala",
     "**/*Suite.scala",
+    "**/*Test.swift",
+    "**/*Tests.swift",
     "**/tests/**",
 )
 

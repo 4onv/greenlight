@@ -817,6 +817,96 @@ jobs:
             self.assertNotIn(("vitest-healthy-heap", "matrix-missing-fail-fast-false"), pairs)
             self.assertNotIn(("non-test-matrix", "matrix-missing-fail-fast-false"), pairs)
 
+    def test_checkout_full_history_in_pr_rule(self) -> None:
+        ci_yaml = """\
+name: Checkout full history CI
+on: [push, pull_request]
+jobs:
+  full-history-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+  shallow-default:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pytest -q
+  depth-one:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - run: pytest -q
+  git-diff-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: git diff --name-only HEAD~1
+      - run: pytest -q
+  turbo-affected-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: turbo run test --affected
+  verify-integrity-job:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: python scripts/verify_integrity.py
+      - run: pytest -q
+  frontend-build-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: npm run build
+"""
+        release_yaml = """\
+name: Release
+on:
+  push:
+    tags: ['v*']
+jobs:
+  release-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pytest -q
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(ci_yaml, encoding="utf-8")
+            (wf_dir / "release.yml").write_text(release_yaml, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                audit_ci.main([str(root), "--json"])
+            data = json.loads(buf.getvalue())
+            pairs = {(f["job"], f["rule"]) for f in data["findings"]}
+            self.assertIn(("full-history-test", "checkout-full-history-in-pr"), pairs)
+            self.assertIn(("frontend-build-full", "checkout-full-history-in-pr"), pairs)
+            flagged = [f for f in data["findings"] if f["rule"] == "checkout-full-history-in-pr"]
+            self.assertTrue(all(f["severity"] == "low" for f in flagged))
+            for clean in (
+                "shallow-default",
+                "depth-one",
+                "git-diff-job",
+                "turbo-affected-job",
+                "verify-integrity-job",
+                "release-test",
+            ):
+                self.assertFalse(
+                    any(job == clean and rule == "checkout-full-history-in-pr" for job, rule in pairs),
+                    clean,
+                )
+
 
 class AuditTestsSuiteTests(unittest.TestCase):
     def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:

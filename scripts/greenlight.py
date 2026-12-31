@@ -83,6 +83,7 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "outdated-eol-action": (2.0, 5.0, 0.1),
     "dockerfile-missing-cache-mount": (2.0, 4.0, 0.5),
     "dockerfile-apt-no-install-recommends": (2.0, 4.0, 0.5),
+    "checkout-full-history-in-pr": (2.0, 5.0, 0.4),
 }
 
 _SEVERITY_DEFAULTS: dict[str, tuple[float, float, float]] = {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, PHP, and Dart using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, PHP, Dart, and Elixir using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -183,7 +183,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart', 'elixir') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -199,6 +199,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "cpp"
     if name.endswith("_test.dart"):
         return "dart"
+    if name.endswith("_test.exs"):
+        return "elixir"
     if PHP_TEST_RE.match(name):
         return "php"
     if path.suffix == ".rs":
@@ -1111,6 +1113,37 @@ def _audit_dart_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+EXUNIT_SKIP_RE = re.compile(r"@(?:module)?tag\s+(?::skip\b|skip\s*:)")
+EXUNIT_SLEEP_RE = re.compile(r"(?:\bProcess|:timer)\.sleep\s*\(")
+
+
+def _elixir_code(text: str) -> str:
+    # Keep the quotes around test names and preserve line numbers.
+    return re.sub(
+        r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#.*""",
+        lambda m: "" if m[0].startswith("#") else m[0][0] * 2,
+        text,
+    )
+
+
+def _audit_elixir_file(rel_path: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    for line, code in enumerate(_elixir_code(text).splitlines(), 1):
+        for match in EXUNIT_SLEEP_RE.finditer(code):
+            findings.append(Finding(
+                "fixed-sleep", "high", rel_path, line,
+                f"Fixed wait in an ExUnit test (`{match.group()}`).",
+                "Wait for a message with `assert_receive` or poll for the expected condition.",
+            ))
+        if EXUNIT_SKIP_RE.search(code):
+            findings.append(Finding(
+                "skipped-test", "info", rel_path, line,
+                "ExUnit skip tag disables a test or module.",
+                "Check why the test is skipped and restore coverage when possible.",
+            ))
+    return findings
+
+
 def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
     findings: list[Finding] = []
@@ -1207,7 +1240,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0, "elixir": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1240,6 +1273,8 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_rust_file(rel, text))
         elif stack == "dart":
             findings.extend(_audit_dart_file(rel, text))
+        elif stack == "elixir":
+            findings.extend(_audit_elixir_file(rel, text))
         elif stack == "php":
             findings.extend(_audit_php_file(rel, text))
 

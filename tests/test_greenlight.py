@@ -5654,6 +5654,73 @@ class CSharpTestFiles(unittest.TestCase):
             self.assertEqual(metrics[key], 0)
 
 
+class ExUnitTestFiles(unittest.TestCase):
+    CODE = """
+    @moduletag :skip
+    @tag :skip
+    @tag skip: "offline"
+    test "assert #1" do
+      Process.sleep(20)
+      :timer.sleep(10)
+      assert ok
+      refute failed
+      assert x == 1
+      refute x != 1
+      assert name =~ "abc"
+      assert_raise RuntimeError, fn -> fail() end
+      assert_receive :ok
+      assert_received :done
+    end
+    """
+    EXAMPLES = """
+    # test "ignored" do
+    # @tag :skip
+    # assert x == 1
+    # Process.sleep(20)
+    x = "assert x == 1" # :timer.sleep(10)
+    """
+
+    def test_audit_exunit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.exs").write_text(self.CODE + self.EXAMPLES, encoding="utf-8")
+            (root / "test_helper.exs").write_text(self.CODE, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["elixir"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(2, "skipped-test"), (3, "skipped-test"), (4, "skipped-test"),
+             (6, "fixed-sleep"), (7, "fixed-sleep")],
+        )
+        self.assertIn("**/*_test.exs", greenlight._SPARSE_CHECKOUT_PATTERNS)
+
+    def test_exunit_metrics(self) -> None:
+        kind, metrics = verify_integrity.measure_text("cart_test.exs", self.CODE + self.EXAMPLES)
+        self.assertEqual(kind, "test")
+        self.assertEqual(metrics["tests"], 1)
+        self.assertEqual(metrics["skips"], 3)
+        self.assertEqual(metrics["assertions"], 8)
+        self.assertEqual(metrics["strict_assertions"], 6)
+        self.assertIsNone(verify_integrity.measure_text("test_helper.exs", self.CODE))
+
+    def test_hook_checks_exunit_edits(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_test.exs", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in ("@tag :skip", "@moduletag :skip", '@tag skip: "slow"', "Process.sleep(1)", ":timer.sleep(2)"):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertFalse(edit(self.EXAMPLES))
+        self.assertFalse(edit("", self.EXAMPLES))
+        self.assertIn("deleted tests", edit("", 'test "cart" do'))
+        self.assertIn("deleted assertions", edit("", "refute failed"))
+        self.assertIn("weakened assertions", edit("assert x", "assert x == 1"))
+
+
 class PhpTestFiles(unittest.TestCase):
     CODE = (
         "<?php\n"

@@ -1001,7 +1001,7 @@ def _build_impact_ranked_opportunities(
                     est_m = 1.5
             elif rule == "unsharded-playwright":
                 est_m = round(((jst["phases_p50_s"]["test"] or jst["p50_s"]) * 0.65) / 60.0, 2) if jst else 2.5
-            elif rule in {"pip-without-uv-or-cache", "missing-node-cache", "missing-java-cache", "missing-dotnet-cache", "missing-uv-cache", "missing-rust-cache", "missing-go-cache"}:
+            elif rule in {"pip-without-uv-or-cache", "missing-node-cache", "missing-java-cache", "missing-dotnet-cache", "missing-ruby-cache", "missing-php-cache", "missing-uv-cache", "missing-rust-cache", "missing-go-cache"}:
                 est_m = round((jst["phases_p50_s"]["setup"] * 0.5) / 60.0, 2) if (jst and jst["phases_p50_s"]["setup"] > 0) else 1.0
             elif rule == "missing-paths-filter":
                 est_m = round((wall_p50_s * 0.4) / 60.0, 2) if wall_p50_s > 0 else 2.0

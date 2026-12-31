@@ -1429,14 +1429,17 @@ def format_report(data: dict[str, Any]) -> str:
 
 
 RULE_CATALOG: dict[str, tuple[str, str]] = {
+    "autouse-mktemp": ('high', 'tmp_path_factory.mktemp called inside an autouse=True fixture in conftest.py.'),
     "brittle-magic-count": ('medium', 'Test asserts a hard-coded count that breaks on unrelated additions.'),
     "cold-subprocess": ('high', 'Test launches a cold subprocess instead of reusing an in-process call.'),
+    "django-flush-without-cache-clear": ('medium', 'Django flush in conftest.py without clearing ORM caches via clear_cache().'),
     "fixed-sleep": ('high', 'Test uses a fixed sleep instead of event/condition synchronization.'),
     "focused-test": ('high', 'Focused test marker (.only / fit / fdescribe) left in the suite.'),
     "go-setenv-with-parallel": ('high', 't.Setenv used in a parallel Go test.'),
     "per-test-browser-launch": ('high', 'Browser launched per test instead of reused across the suite.'),
     "skipped-test": ('info', 'Skipped or xfailed test left in the suite.'),
     "spring-dirties-context": ('high', '@DirtiesContext reloads the Spring context between tests.'),
+    "uncached-yaml-load": ('medium', 'yaml.safe_load executed inside a loop in a test file.'),
 }
 
 def main(argv: list[str] | None = None) -> int:

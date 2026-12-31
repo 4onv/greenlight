@@ -787,6 +787,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Alias for --format json.",
     )
     parser.add_argument(
+        "--list-rules",
+        action="store_true",
+        help="List rule IDs, severities and descriptions by category (ci/tests), then exit 0.",
+    )
+    parser.add_argument(
         "--summary",
         action="store_true",
         help="Print one text summary line; other output formats are unchanged.",
@@ -829,6 +834,35 @@ def main(argv: list[str] | None = None) -> int:
     greenlight_config.add_ignore_options(parser)
     parser.add_argument("-o", "--output", metavar="PATH", help="Write the report to PATH (UTF-8) instead of stdout.")
     args = parser.parse_args(argv)
+    if args.list_rules:
+        catalog = {
+            category: [
+                {"rule": rule, "severity": sev, "description": desc}
+                for rule, (sev, desc) in sorted(module.RULE_CATALOG.items())
+            ]
+            for category, module in (("ci", audit_ci), ("tests", audit_tests))
+        }
+        if args.format == "json":
+            report = json.dumps(catalog, indent=2)
+        else:
+            lines = []
+            for category, rows in catalog.items():
+                lines.append(f"[{category}]")
+                for row in rows:
+                    lines.append(f"  {row['rule']:40s} {row['severity']:8s} {row['description']}")
+            report = "\n".join(lines)
+        if args.output is None:
+            print(report)
+        else:
+            out_path = Path(args.output)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with out_path.open("w", encoding="utf-8", newline="\n") as output_file:
+                    output_file.write(report.rstrip("\n") + "\n")
+            except OSError as exc:
+                print(f"error: cannot write report to {args.output}: {exc}", file=sys.stderr)
+                return 2
+        return 0
     if args.min_score is not None and not 0 <= args.min_score <= 100:
         print("error: --min-score must be in the range 0..100", file=sys.stderr)
         return 2

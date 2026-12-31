@@ -1974,6 +1974,66 @@ class UnifiedGreenlightCliTests(unittest.TestCase):
             _, filtered_out = run("--format", "github", "--ignore-rule", ignored_rule)
             self.assertNotIn(f"title={ignored_rule}::", filtered_out)
             self.assertEqual(run("--format", "github")[0], 0)
+    def test_list_rules_text_and_json_across_all_three_scripts(self) -> None:
+        def invoke(main_fn, *flags: str) -> tuple[int, str]:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main_fn(list(flags))
+            return code, out.getvalue()
+
+        for main_fn, catalog in (
+            (audit_ci.main, audit_ci.RULE_CATALOG),
+            (audit_tests.main, audit_tests.RULE_CATALOG),
+        ):
+            with self.subTest(script=main_fn.__module__):
+                code, text = invoke(main_fn, "--list-rules")
+                self.assertEqual(code, 0)
+                for rule, (sev, desc) in catalog.items():
+                    self.assertIn(rule, text)
+                    self.assertIn(sev, text)
+                    self.assertIn(desc, text)
+                code, raw = invoke(main_fn, "--list-rules", "--json")
+                self.assertEqual(code, 0)
+                rows = json.loads(raw)
+                self.assertEqual({r["rule"] for r in rows}, set(catalog))
+                self.assertTrue(all(r["description"] and r["severity"] for r in rows))
+
+        code, text = invoke(greenlight.main, "--list-rules")
+        self.assertEqual(code, 0)
+        self.assertIn("[ci]", text)
+        self.assertIn("[tests]", text)
+        for rule in audit_ci.RULE_CATALOG:
+            self.assertIn(rule, text)
+        for rule in audit_tests.RULE_CATALOG:
+            self.assertIn(rule, text)
+        for flags in (("--list-rules", "--format", "json"), ("--list-rules", "--json")):
+            with self.subTest(flags=flags):
+                code, raw = invoke(greenlight.main, *flags)
+                self.assertEqual(code, 0)
+                data = json.loads(raw)
+                self.assertEqual(set(data), {"ci", "tests"})
+                self.assertEqual({r["rule"] for r in data["ci"]}, set(audit_ci.RULE_CATALOG))
+                self.assertEqual({r["rule"] for r in data["tests"]}, set(audit_tests.RULE_CATALOG))
+
+    def test_list_rules_catalog_stays_in_sync_with_ci_rule_weights(self) -> None:
+        self.assertTrue(set(greenlight._CI_RULE_WEIGHTS) <= set(audit_ci.RULE_CATALOG))
+        for rule, (sev, desc) in audit_ci.RULE_CATALOG.items():
+            self.assertIn(sev, {"low", "medium", "high", "info"}, rule)
+            self.assertTrue(desc.strip(), rule)
+        for rule, (sev, desc) in audit_tests.RULE_CATALOG.items():
+            self.assertIn(sev, {"low", "medium", "high", "info"}, rule)
+            self.assertTrue(desc.strip(), rule)
+
+    def test_list_rules_honors_output_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "nested" / "rules.json"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = greenlight.main(["--list-rules", "--format", "json", "-o", str(out_path)])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue(), "")
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(data), {"ci", "tests"})
 
 
 class V200AuditCiAndFalsePositiveTests(unittest.TestCase):

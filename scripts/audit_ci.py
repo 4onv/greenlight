@@ -3100,6 +3100,56 @@ def format_report(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+
+RULE_CATALOG: dict[str, tuple[str, str]] = {
+    "asymmetric-os-xdist": ('high', 'pytest-xdist worker count does not match the CI runner matrix.'),
+    "bitbucket-missing-cache": ('medium', 'Bitbucket Pipelines step installs dependencies or runs tests/builds without caches.'),
+    "bitbucket-missing-max-time": ('low', 'Bitbucket Pipelines test/build step has no step or global max-time.'),
+    "cargo-incremental-with-sccache": ('high', 'Cargo incremental compilation enabled alongside sccache.'),
+    "checkout-full-history-in-pr": ('low', 'actions/checkout uses fetch-depth: 0 on a test/build job that does not inspect git history.'),
+    "ci-masked-failure": ('high', 'Test step or command swallows its exit status with || true or continue-on-error.'),
+    "circleci-floating-docker-image": ('low', 'CircleCI Docker executor image floats on latest or omits a version tag.'),
+    "circleci-missing-cache": ('medium', 'CircleCI job installs dependencies or builds without restore_cache/save_cache.'),
+    "circleci-missing-no-output-timeout": ('low', 'CircleCI test/build job omits no_output_timeout.'),
+    "dockerfile-apk-without-no-cache": ('medium', 'apk add without --no-cache, cache cleanup, or BuildKit cache mount.'),
+    "dockerfile-apt-lists-not-cleaned": ('medium', 'apt-get install without removing /var/lib/apt/lists in the same layer.'),
+    "dockerfile-apt-no-install-recommends": ('low', 'apt-get install without --no-install-recommends.'),
+    "dockerfile-copy-before-deps": ('high', 'COPY source before dependency install, invalidating the dependency layer.'),
+    "dockerfile-missing-cache-mount": ('low', 'RUN package install without a BuildKit cache mount.'),
+    "dockerfile-missing-dockerignore": ('medium', 'Dockerfile without a .dockerignore, bloating build context.'),
+    "dockerfile-pip-without-no-cache-dir": ('low', 'pip install caches downloaded wheels in the image layer without --no-cache-dir or cache mount.'),
+    "duplicate-rust-cache": ('medium', 'Multiple Rust cache actions configured in one job.'),
+    "gitlab-missing-cache": ('medium', 'GitLab job without a cache block for package dependencies.'),
+    "gitlab-missing-interruptible": ('high', 'GitLab job without interruptible: true for cancel-in-progress.'),
+    "gitlab-missing-timeout": ('low', 'GitLab job without a timeout.'),
+    "gitlab-serial-stage-blocks-core": ('high', 'Serial GitLab stage blocks faster core jobs.'),
+    "go-cache-disabled": ('medium', 'Go cache explicitly disabled in a CI job.'),
+    "go-test-count-1": ('high', 'go test -count=1 defeats the Go test result cache.'),
+    "matrix-missing-fail-fast-false": ('medium', 'CI matrix without fail-fast: false, cancelling sibling shards.'),
+    "merge-group-cancel-in-progress": ('medium', 'merge_group concurrency group can evict a sibling run.'),
+    "merge-group-paths-filter-guard": ('medium', 'merge_group run lacks a paths-filter guard.'),
+    "missing-bun-cache": ('low', 'Bun install without cache configuration.'),
+    "missing-cancel-in-progress": ('high', 'PR concurrency block does not enable cancel-in-progress.'),
+    "missing-concurrency": ('high', 'PR workflow lacks top-level concurrency with cancel-in-progress.'),
+    "missing-dotnet-cache": ('medium', 'dotnet restore without NuGet cache.'),
+    "missing-go-cache": ('medium', 'Go setup or build without Go module cache.'),
+    "missing-java-cache": ('medium', 'JVM setup without dependency cache.'),
+    "missing-node-cache": ('medium', 'Node package install without actions/setup-node cache.'),
+    "missing-paths-filter": ('medium', 'Multi-job PR CI workflow lacks a paths-filter.'),
+    "missing-rust-cache": ('high', 'Cargo build/test without Rust dependency cache.'),
+    "missing-timeout-minutes": ('low', 'GitHub job without timeout-minutes.'),
+    "missing-uv-cache": ('medium', 'Legacy setup-uv without caching enabled.'),
+    "outdated-eol-action": ('low', 'GitHub Action pinned to an EOL major version.'),
+    "pip-without-uv-or-cache": ('high', 'pip install without package caching or uv.'),
+    "playwright-in-non-web-job": ('high', 'Playwright browsers installed in a job without web/E2E work.'),
+    "postgres-without-tmpfs": ('medium', 'Postgres service container without tmpfs for speed.'),
+    "serial-coverage-pytest": ('medium', 'Coverage run serializes pytest across shards.'),
+    "serial-needs-build-blocks-core": ('high', 'Serial dependency chain blocks core build jobs.'),
+    "unsharded-playwright": ('medium', 'Playwright suite runs without sharding.'),
+    "uv-cache-prunes-wheels": ('medium', 'setup-uv prune-cache strips prebuilt binary wheels.'),
+    "vitest-low-heap-cap": ('medium', 'Inline NODE_OPTIONS --max-old-space-size cap below 1536 MB.'),
+}
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, CircleCI, and Dockerfiles for high-signal CI bottlenecks."
@@ -3116,12 +3166,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit machine-readable JSON output.",
     )
     parser.add_argument(
+        "--list-rules",
+        action="store_true",
+        help="List CI/Dockerfile rule IDs, severities and descriptions, then exit 0.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if any findings are reported.",
     )
     greenlight_config.add_ignore_options(parser)
     args = parser.parse_args(argv)
+    if args.list_rules:
+        rows = [
+            {"rule": rule, "severity": sev, "description": desc}
+            for rule, (sev, desc) in sorted(RULE_CATALOG.items())
+        ]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['rule']:40s} {row['severity']:8s} {row['description']}")
+        return 0
 
     target = Path(args.path)
     if not target.is_dir():

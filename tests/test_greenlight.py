@@ -1216,6 +1216,44 @@ class GuardrailHookTests(unittest.TestCase):
 
 
 class UnifiedGreenlightCliTests(unittest.TestCase):
+    def test_summary_is_compact_and_preserves_strict_and_structured_output(self) -> None:
+        with mock.patch.object(greenlight.time, "perf_counter", return_value=0.0):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+
+                def invoke(*flags: str) -> tuple[int, str]:
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = greenlight.main([str(root), *flags])
+                    return code, output.getvalue()
+
+                for has_findings in (False, True):
+                    if has_findings:
+                        workflows = root / ".github" / "workflows"
+                        workflows.mkdir(parents=True)
+                        (workflows / "ci.yml").write_text(
+                            "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                            "    steps:\n      - run: pytest\n",
+                            encoding="utf-8",
+                        )
+                    with self.subTest(has_findings=has_findings):
+                        strict_code, raw = invoke("--format", "json", "--strict")
+                        data = json.loads(raw)
+                        score = data["scorecard"]
+                        self.assertEqual(strict_code, int(has_findings))
+                        code, summary = invoke("--summary", "--strict")
+                        self.assertEqual(code, strict_code)
+                        self.assertEqual(summary.splitlines(), [
+                            f"Greenlight Audit | Grade {score['grade']} ({score['score']}/100) | "
+                            f"CI {score['ci_findings']} | Tests {score['test_findings']} | {data['elapsed_ms']}ms"
+                        ])
+                        for fmt in ("json", "sarif", "markdown", "github"):
+                            with self.subTest(format=fmt):
+                                self.assertEqual(invoke("--format", fmt, "--summary", "--strict"),
+                                                 invoke("--format", fmt, "--strict"))
+                        self.assertEqual(invoke("--json", "--summary", "--strict"),
+                                         invoke("--json", "--strict"))
+
     def test_output_writes_all_formats_to_nested_utf8_files(self) -> None:
         # The report includes the elapsed time, so freeze the clock to compare two runs.
         frozen_clock = mock.patch.object(greenlight.time, "perf_counter", return_value=0.0)

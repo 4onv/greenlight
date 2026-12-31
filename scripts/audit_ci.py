@@ -2432,6 +2432,100 @@ def _docker_apt_risks(inst: str) -> tuple[bool, bool]:
     return recommends, lists and not cached
 
 
+def _docker_run_tokens(inst: str) -> list[str] | None:
+    lexer = shlex.shlex(inst, posix=True, punctuation_chars=";&|()")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)[1:]  # Skip RUN.
+    except ValueError:
+        return None  # Incomplete shell quoting.
+
+
+def _mount_cache_target(token: str, target_re: str) -> bool:
+    if not token.startswith("--mount="):
+        return False
+    options = token[len("--mount="):].split(",")
+    return "type=cache" in options and any(re.fullmatch(target_re, opt) for opt in options)
+
+
+def _docker_apk_uncached(inst: str) -> bool:
+    """Return whether RUN invokes `apk add` without `--no-cache`, cleanup, or cache mount."""
+    if "apk" not in inst:
+        return False
+    tokens = _docker_run_tokens(inst)
+    if tokens is None:
+        return False
+
+    cached = uncached_add = False
+    command: list[str] = []
+    for token in tokens + [";"]:
+        if not command and token.startswith("--mount="):
+            if _mount_cache_target(token, r"(?:target|dst|destination)=/var/cache/apk/?"):
+                cached = True
+            continue
+        if not command and re.match(r"(?:--[a-z-]+|[A-Za-z_][A-Za-z0-9_]*)=", token):
+            continue
+        if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+            command.append(token)
+            continue
+        if command and command[0] == "apk" and "add" in command:
+            if "--no-cache" not in command:
+                uncached_add = True
+        elif command and command[0] == "rm" and "/var/cache/apk/*" in command:
+            uncached_add = False
+        command = []
+    return uncached_add and not cached
+
+
+def _docker_pip_uncached(inst: str, *, pip_no_cache_env: bool) -> bool:
+    """Return whether RUN invokes `pip install` or `pip3 install` without disabling/caching wheels."""
+    if "pip" not in inst or pip_no_cache_env:
+        return False
+    tokens = _docker_run_tokens(inst)
+    if tokens is None:
+        return False
+
+    cached = False
+    command: list[str] = []
+    cmd_env_no_cache = False
+    for token in tokens + [";"]:
+        if not command and token.startswith("--mount="):
+            if _mount_cache_target(token, r"(?:target|dst|destination)=.*/\.?cache/pip/?"):
+                cached = True
+            continue
+        if not command and re.match(r"PIP_NO_CACHE_DIR=", token):
+            val = token.split("=", 1)[1].lower()
+            if val in {"1", "true", "yes", "on"}:
+                cmd_env_no_cache = True
+            continue
+        if not command and re.match(r"(?:--[a-z-]+|[A-Za-z_][A-Za-z0-9_]*)=", token):
+            continue
+        if token not in {";", "&&", "||", "|", "&", "(", ")"}:
+            command.append(token)
+            continue
+        if command and command[0] in {"pip", "pip3"} and "install" in command:
+            if "--no-cache-dir" not in command and not cmd_env_no_cache:
+                return not cached
+        command = []
+        cmd_env_no_cache = False
+    return False
+
+
+def _env_sets_pip_no_cache_dir(inst: str) -> bool | None:
+    """Parse `ENV PIP_NO_CACHE_DIR...` returning True/False if set, else None."""
+    if "PIP_NO_CACHE_DIR" not in inst:
+        return None
+    m = re.search(r"\bPIP_NO_CACHE_DIR(?:=|\s+)([^\s]+)", inst)
+    if not m:
+        return None
+    val = m.group(1).strip("\"'").lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> list[Finding]:
     findings: list[Finding] = []
     instructions = _join_dockerfile_continuations(text)
@@ -2442,12 +2536,20 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
     any_broad_copy = False
     reported_copy_before_deps = False
     reported_missing_mount = False
+    pip_no_cache_env = False
 
     for lineno, inst in instructions:
         upper_head = inst.split(None, 1)[0].upper() if inst.split() else ""
         if upper_head == "FROM":
             broad_copy_line = None
             reported_copy_before_deps = False
+            pip_no_cache_env = False
+            continue
+
+        if upper_head == "ENV":
+            parsed = _env_sets_pip_no_cache_dir(inst)
+            if parsed is not None:
+                pip_no_cache_env = parsed
             continue
 
         if upper_head in {"COPY", "ADD"}:
@@ -2458,6 +2560,30 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
             continue
 
         if upper_head == "RUN":
+            if _docker_apk_uncached(inst):
+                findings.append(
+                    Finding(
+                        rule="dockerfile-apk-without-no-cache",
+                        severity="medium",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="Alpine package indexes can remain in this image layer.",
+                        fix="Use `apk add --no-cache`, append `&& rm -rf /var/cache/apk/*`, or mount `--mount=type=cache,target=/var/cache/apk`.",
+                    )
+                )
+            if _docker_pip_uncached(inst, pip_no_cache_env=pip_no_cache_env):
+                findings.append(
+                    Finding(
+                        rule="dockerfile-pip-without-no-cache-dir",
+                        severity="low",
+                        file=rel_path,
+                        line=lineno,
+                        job="(dockerfile)",
+                        message="`pip install` caches downloaded wheels inside the image layer.",
+                        fix="Pass `--no-cache-dir`, set `ENV PIP_NO_CACHE_DIR=1`, or mount `--mount=type=cache,target=/root/.cache/pip`.",
+                    )
+                )
             recommends, lists = _docker_apt_risks(inst)
             if recommends:
                 findings.append(

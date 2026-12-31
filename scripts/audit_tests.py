@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency static test-suite speed & flakiness auditor for Greenlight.
 
-Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, and PHP using
+Walks test files across Python, TypeScript/JavaScript, Go, Java, C#, C++, Rust, PHP, and Dart using
 Python's standard library only, reporting concrete speed/flakiness antipatterns
 with file:line, rule, severity, and a 1-line fix, plus a Vitest `isolate: false`
 partition map for JS/TS suites.
@@ -183,7 +183,7 @@ class Finding:
 
 
 def classify_test_file(path: Path, root: Path | None = None) -> str | None:
-    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php') for test files."""
+    """Return stack tag ('python', 'js_ts', 'go', 'java', 'csharp', 'cpp', 'rust', 'php', 'dart') for test files."""
     name = path.name
     if PY_TEST_RE.match(name):
         return "python"
@@ -197,6 +197,8 @@ def classify_test_file(path: Path, root: Path | None = None) -> str | None:
         return "csharp"
     if name.endswith(CPP_TEST_SUFFIXES):
         return "cpp"
+    if name.endswith("_test.dart"):
+        return "dart"
     if PHP_TEST_RE.match(name):
         return "php"
     if path.suffix == ".rs":
@@ -219,7 +221,7 @@ def _safe_read(path: Path) -> str:
 
 
 def _strip_c_style_comments(
-    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False
+    text: str, *, blank_strings: bool = False, cpp: bool = False, php: bool = False, dart: bool = False
 ) -> str:
     """Replace // and /* */ comments with spaces while preserving newlines and string literals.
 
@@ -255,6 +257,27 @@ def _strip_c_style_comments(
             else:
                 out.append(keep(ch))
             i += 1
+            continue
+
+        if dart and (ch in "'\"" or (ch == "r" and nxt in {"'", '"'})):
+            # Dart raw strings ignore backslash escapes. Triple quotes span lines.
+            raw = ch == "r"
+            if raw:
+                out.append(ch)
+                i += 1
+            quote = text[i]
+            delimiter = quote * 3 if text.startswith(quote * 3, i) else quote
+            out.append(delimiter)
+            i += len(delimiter)
+            while i < n and not text.startswith(delimiter, i):
+                if not raw and text[i] == "\\" and i + 1 < n:
+                    out.append(keep(text[i]))
+                    i += 1
+                out.append(keep(text[i]))
+                i += 1
+            if i < n:
+                out.append(delimiter)
+                i += len(delimiter)
             continue
 
         if cpp and ch == "'" and i and text[i - 1].isdigit() and nxt.isdigit():
@@ -311,12 +334,19 @@ def _strip_c_style_comments(
 
         if ch == "/" and nxt == "*":
             out.append("  ")
+            depth = 1
             i += 2
-            while i < n:
+            while i < n and depth:
+                if dart and text.startswith("/*", i):
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                    continue
                 if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
                     out.append("  ")
                     i += 2
-                    break
+                    depth -= 1
+                    continue
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
             continue
@@ -1041,6 +1071,46 @@ def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+DART_SLEEP_RE = re.compile(r"\bFuture\s*(?:<[^>]*>\s*)?\.\s*delayed\s*\(")
+_DART_CALL_TOKEN = re.compile(
+    r"\b(?:testWidgets|test|group)\s*\(|[(){}\[\]]|\bskip\s*:\s*(?:true\b|r?['\"])"
+)
+
+
+def dart_skip_offsets(cleaned: str) -> list[int]:
+    """Only count skip arguments directly inside a test or group call."""
+    calls: list[bool] = []
+    offsets = []
+    for token in _DART_CALL_TOKEN.finditer(cleaned):
+        value = token[0]
+        if value in ")}]":
+            if calls:
+                calls.pop()
+        elif value.startswith("skip"):
+            if calls and calls[-1]:
+                offsets.append(token.start())
+        else:
+            calls.append(value.endswith("(") and value != "(")
+    return offsets
+
+
+def _audit_dart_file(rel_path: str, text: str) -> list[Finding]:
+    cleaned = _strip_c_style_comments(text, blank_strings=True, dart=True)
+    findings = []
+    for offset in dart_skip_offsets(cleaned):
+        findings.append(Finding(
+            "skipped-test", "info", rel_path, cleaned.count("\n", 0, offset) + 1,
+            "Skipped Dart test or group.", "Check the skip reason and restore coverage when possible.",
+        ))
+    for match in DART_SLEEP_RE.finditer(cleaned):
+        findings.append(Finding(
+            "fixed-sleep", "high", rel_path, cleaned.count("\n", 0, match.start()) + 1,
+            "Fixed wait in a Dart test (`Future.delayed`).",
+            "Wait for a condition or advance the test clock instead of sleeping.",
+        ))
+    return findings
+
+
 def _audit_php_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text, blank_strings=True, php=True)
     findings: list[Finding] = []
@@ -1137,7 +1207,7 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
     root, test_files = _collect_test_files(target)
     vitest_browser_mode = detect_vitest_browser_mode(root)
 
-    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0}
+    scanned_by_stack = {"python": 0, "js_ts": 0, "go": 0, "java": 0, "csharp": 0, "cpp": 0, "rust": 0, "php": 0, "dart": 0}
     findings: list[Finding] = []
     dom_isolated: list[str] = []
     dom_shared: list[str] = []
@@ -1168,6 +1238,8 @@ def audit_tests(target: Path, *, ignore_rules: set[str] | None = None) -> dict[s
             findings.extend(_audit_c_family_file(rel, text, stack))
         elif stack == "rust":
             findings.extend(_audit_rust_file(rel, text))
+        elif stack == "dart":
+            findings.extend(_audit_dart_file(rel, text))
         elif stack == "php":
             findings.extend(_audit_php_file(rel, text))
 

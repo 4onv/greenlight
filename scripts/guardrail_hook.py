@@ -2,7 +2,7 @@
 """Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
-  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP):
+  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP, Dart):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
        `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
@@ -53,7 +53,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 def _audit_tests() -> Any:
-    """Load shared test helpers on the first JS/TS, C#, C++ or PHP test edit."""
+    """Load shared test helpers on the first JS/TS, C#, C++, Dart or PHP test edit."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     import audit_tests
@@ -124,6 +124,7 @@ def classify_file(file_path: str) -> str | None:
         or (name.endswith((".cc", ".cpp")) and name.endswith(_audit_tests().CPP_TEST_SUFFIXES))
         or RUST_TEST_NAME_RE.match(name)
         or PHP_TEST_RE.match(name)
+        or name.endswith("_test.dart")
     ):
         return "test"
     if path.suffix == ".rs" and "tests" in path.parts[:-1]:
@@ -260,6 +261,7 @@ CLOSE_TO_DIGITS_RE = re.compile(
 
 # Multi-language assertion, STRICT assertion, & test-definition counters
 ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(r"\bexpect(?:Later)?\s*\("),
     "py": re.compile(
         r"(?:^\s*assert\b|\bself\.assert[A-Z]\w*\s*\(|\bpytest\.raises\s*\(|\bpytest\.warns\s*\(|\bexpect\s*\()",
     ),
@@ -286,6 +288,10 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(
+        r"\b(?:equals|same|throwsA|findsNWidgets)\s*\(|"
+        r"\b(?:findsOneWidget|findsNothing|findsWidgets|isTrue|isFalse|isNull|isNotNull)\b"
+    ),
     "py": re.compile(
         r"(?:^\s*assert\b[^\n]*(?:==|!=|<=|>=|<|>|\bin\b|\bis\b)|\bself\.assert(?:Equal|NotEqual|AlmostEqual|In|NotIn|Raises|DictEqual|ListEqual|CountEqual|Regex)\s*\(|\bpytest\.raises\s*\()",
     ),
@@ -317,6 +323,7 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
+    "dart": re.compile(r"\b(?:testWidgets|test)\s*\("),
     "py": re.compile(r"^\s*(?:async\s+)?def\s+test_\w+\s*\("),
     "js": re.compile(r"(?:^|[;{])\s*(?:await\s+)?(?:(?:\bt\.)?test|it)\s*\("),
     "go": re.compile(r"^\s*func\s+Test\w*\s*\("),
@@ -350,6 +357,8 @@ def _lang_for_test_file(file_path: str) -> str:
         return "cpp"
     if low.endswith(".rs"):
         return "rs"
+    if low.endswith(".dart"):
+        return "dart"
     if low.endswith(".php"):
         return "php"
     return "js"
@@ -1184,6 +1193,14 @@ def _analyze_file_edits(
                 new_code = js._strip_c_style_comments(new_s, blank_strings=True)
                 if any(js.JS_CYPRESS_WAIT_RE.search(line) for line in _added_lines(old_code, new_code)):
                     add_hit("cy.wait(")
+            if lang == "dart":
+                dart = _audit_tests()
+                old_s = dart._strip_c_style_comments(old_s, blank_strings=True, dart=True)
+                new_s = dart._strip_c_style_comments(new_s, blank_strings=True, dart=True)
+                if len(dart.dart_skip_offsets(new_s)) > len(dart.dart_skip_offsets(old_s)):
+                    add_hit("Dart test or group skip")
+                if len(dart.DART_SLEEP_RE.findall(new_s)) > len(dart.DART_SLEEP_RE.findall(old_s)):
+                    add_hit("Future.delayed(")
             if c_family is not None:
                 old_s = c_family._strip_c_style_comments(
                     old_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php"

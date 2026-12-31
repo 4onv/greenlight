@@ -152,6 +152,7 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     *(f"**/*{suffix}" for suffix in audit_tests.CPP_TEST_SUFFIXES),
     "**/*_test.rs",
     "**/*Test.php",
+    "**/*_test.dart",
     "**/tests/**",
 )
 

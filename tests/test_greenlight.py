@@ -5494,6 +5494,72 @@ class GoogleTestFiles(unittest.TestCase):
         self.assertIn("weakened assertions", edit("EXPECT_TRUE(ok);", "ASSERT_EQ(1, total);"))
 
 
+class DartTestFiles(unittest.TestCase):
+    NAME = "test/cart_test.dart"
+    CODE = (
+        "group('cart', () {\n"
+        "  test('price', () { expect(total, equals(3)); }, skip: true);\n"
+        "  testWidgets('view', (tester) async {\n"
+        "    await Future.delayed(Duration(seconds: 1));\n"
+        "    expect(find.text('cart'), findsOneWidget);\n"
+        "    await expectLater(load(), throwsA(isA<Error>()));\n"
+        "  }, skip: 'offline');\n"
+        "},\n"
+        'skip: "later");\n'
+    )
+
+    def edit(self, new: str, old: str = "") -> str:
+        return guardrail_hook.check_payload({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": self.NAME, "old_string": old, "new_string": new},
+        }) or ""
+
+    def test_audit_and_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_test.dart").write_text(self.CODE, encoding="utf-8")
+            (root / "cart.dart").write_text(self.CODE, encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["dart"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(2, "skipped-test"), (4, "fixed-sleep"), (7, "skipped-test"), (9, "skipped-test")],
+        )
+        kind, metrics = verify_integrity.measure_text(self.NAME, self.CODE)
+        self.assertEqual(kind, "test")
+        self.assertEqual(tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips")),
+                         (2, 3, 3, 3))
+        self.assertIsNone(verify_integrity.measure_text("cart.dart", self.CODE))
+
+    def test_hook_blocks_skips_waits_and_weaker_edits(self) -> None:
+        for code in ("test('x', () {}, skip: true);", "group('g', () {}, skip: 'later');",
+                     "testWidgets('x', (tester) {}, skip: 'later');", "await Future.delayed(delay);"):
+            with self.subTest(code=code):
+                self.assertTrue(self.edit(code))
+        self.assertIn("deleted tests", self.edit("", "testWidgets('x', (tester) {});"))
+        self.assertIn("deleted assertions", self.edit("", "await expectLater(f, throwsA(e));"))
+        self.assertIn("weakened assertions", self.edit("expect(x, anything);", "expect(x, equals(1));"))
+
+    def test_ignore_comments_strings_and_unrelated_skips(self) -> None:
+        code = (
+            "// test('x', () {}, skip: true);\n"
+            "/* nested /* comment */ expect(x, equals(1)); Future.delayed(d); */\n"
+            "final sample = r'''\n"
+            "testWidgets('demo', (tester) { expect(x, findsOneWidget); }, skip: true);\n"
+            "Future.delayed(d);''';\n"
+            "test('expect(x, equals(2))', () { load(skip: true); }, skip: false);\n"
+        )
+        self.assertEqual(self.edit(code), "")
+        _, metrics = verify_integrity.measure_text(self.NAME, code)
+        self.assertEqual(tuple(metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips")),
+                         (1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cart_test.dart"
+            path.write_text(code, encoding="utf-8")
+            self.assertEqual(audit_tests.audit_tests(path)["findings"], [])
+
+
 class CSharpTestFiles(unittest.TestCase):
     FIXTURES = {
         "CartTests.cs": (

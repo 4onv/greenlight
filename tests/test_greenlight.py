@@ -2099,6 +2099,91 @@ jobs:
             self.assertNotIn((".github/workflows/nextjs_like.yml", "missing-paths-filter"), rules_by_file)
             self.assertIn((".github/workflows/legacy_uv.yml", "missing-uv-cache"), rules_by_file)
 
+    def test_bitbucket_pipelines_audits_steps_and_repo_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "bitbucket-pipelines.yml"
+            config.write_text(
+                """\
+pipelines:
+  default:
+    - parallel:
+        - step:
+            name: JS tests
+            caches: []
+            script:
+              - npm ci
+              - npm test || true
+        - step:
+            name: Go tests
+            script:
+              - |
+                go test -count=1 ./...
+                pytest; true
+        - step:
+            name: Cached build
+            caches: [node]
+            max-time: 10
+            script:
+              - npm run build
+        - step:
+            name: "pytest || true"
+            script:
+              - echo done
+              - pipe: vendor/example:1.0
+                variables:
+                  DESCRIPTION: "pytest || true"
+""",
+                encoding="utf-8",
+            )
+            data = audit_ci.audit_repo(root)
+            self.assertIn("bitbucket-pipelines.yml", data["workflows_scanned"])
+            findings = data["findings"]
+            self.assertEqual(
+                {(f["rule"], f["job"], f["severity"]) for f in findings},
+                {
+                    ("bitbucket-missing-cache", "JS tests", "medium"),
+                    ("bitbucket-missing-max-time", "JS tests", "low"),
+                    ("ci-masked-failure", "JS tests", "high"),
+                    ("bitbucket-missing-cache", "Go tests", "medium"),
+                    ("bitbucket-missing-max-time", "Go tests", "low"),
+                    ("ci-masked-failure", "Go tests", "high"),
+                    ("go-test-count-1", "Go tests", "high"),
+                },
+            )
+            self.assertEqual({f["file"] for f in findings}, {"bitbucket-pipelines.yml"})
+            self.assertTrue(all(f["line"] > 0 for f in findings))
+            self.assertIn("/bitbucket-pipelines.yml", greenlight._SPARSE_CHECKOUT_PATTERNS)
+            for rule in ("bitbucket-missing-cache", "bitbucket-missing-max-time"):
+                self.assertIn(rule, greenlight._CI_RULE_WEIGHTS)
+
+    def test_bitbucket_pipelines_honors_local_and_global_limits(self) -> None:
+        clean = """\
+options:
+  max-time: 20
+pipelines:
+  default:
+    - step:
+        name: Node
+        caches:
+          - node
+        script:
+          - npm ci
+          - npm test
+    - step:
+        name: Build
+        max-time: 10
+        caches: [node]
+        script: ["npm run build"]
+    - step:
+        name: Go
+        caches:
+          - go
+        script:
+          - go test ./... # go test -count=1
+"""
+        self.assertEqual(audit_ci.audit_bitbucket_pipelines("bitbucket-pipelines.yml", clean), [])
+
     def test_merge_group_timeout_masked_failure_eol_dockerfile_and_gitlab(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

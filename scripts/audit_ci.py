@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Dockerfiles).
+"""Zero-dependency CI bottleneck auditor for Greenlight (GitHub Actions, GitLab CI, Bitbucket Pipelines, Dockerfiles).
 
 Scans:
   - `.github/workflows/*.yml` / `*.yaml` (with local reusable workflow & composite action resolution,
     graph-semantic `needs:` output/artifact checking, and `merge_group` concurrency-group evaluation)
   - `.gitlab-ci.yml` / `.gitlab-ci.yaml` (with recursive local `include:` and `extends:` template resolution)
+  - `bitbucket-pipelines.yml` (literal step scripts, caches and time limits)
   - `Dockerfile*` (layer ordering, BuildKit cache mounts, `.dockerignore`)
 
 Uses Python stdlib only with line-aware parsing and zero external dependencies.
@@ -2392,6 +2393,129 @@ def audit_gitlab_ci(
 
 
 # ---------------------------------------------------------------------------
+# Bitbucket Pipelines (`bitbucket-pipelines.yml`) Auditor
+# ---------------------------------------------------------------------------
+
+_BITBUCKET_INSTALL_RE = re.compile(
+    r"\b(?:pip3?\s+install|uv\s+sync|npm\s+(?:ci|install)|(?:pnpm|yarn|bun)\s+install|"
+    r"go\s+mod\s+download|cargo\s+fetch|mvn\s+dependency:go-offline)\b",
+    re.I,
+)
+_BITBUCKET_BUILD_RE = re.compile(r"\b(?:go\s+build|cargo\s+build|mvnw?\s+(?:package|verify)|gradlew?\s+build)\b", re.I)
+
+
+def _bitbucket_properties(
+    rows: list[tuple[int, str]],
+) -> dict[str, tuple[int, str, list[tuple[int, str]]]]:
+    """Separate immediate YAML mapping keys from their child lines."""
+    keys = [(i, _split_kv(raw)) for i, (_, raw) in enumerate(rows) if _split_kv(raw)]
+    if not keys:
+        return {}
+    indent = min(_indent(rows[i][1]) for i, _ in keys)
+    keys = [(i, kv) for i, kv in keys if _indent(rows[i][1]) == indent]
+    properties: dict[str, tuple[int, str, list[tuple[int, str]]]] = {}
+    for pos, (idx, kv) in enumerate(keys):
+        assert kv is not None
+        end = keys[pos + 1][0] if pos + 1 < len(keys) else len(rows)
+        properties[kv[0]] = (rows[idx][0], kv[1], rows[idx + 1 : end])
+    return properties
+
+
+def _bitbucket_commands(
+    script: tuple[int, str, list[tuple[int, str]]],
+) -> list[tuple[int, str]]:
+    line, val, rows = script
+    if val:
+        return [(line, cmd) for cmd in _parse_inline_list(val)]
+    items = [i for i, (_, raw) in enumerate(rows) if raw.lstrip().startswith("- ")]
+    if not items:
+        return []
+    indent = min(_indent(rows[i][1]) for i in items)
+    items = [i for i in items if _indent(rows[i][1]) == indent]
+    commands: list[tuple[int, str]] = []
+    for pos, idx in enumerate(items):
+        line, raw = rows[idx]
+        item = raw.strip()[2:].strip()
+        if re.match(r"^pipe\s*:", item):
+            continue  # Named pipes and their variables are not literal shell commands.
+        if item.startswith(("|", ">")):
+            end = items[pos + 1] if pos + 1 < len(items) else len(rows)
+            block = [(n, raw.strip()) for n, raw in rows[idx + 1 : end]]
+            if item.startswith(">") and block:
+                commands.append((block[0][0], " ".join(raw for _, raw in block)))
+            else:
+                commands.extend(block)
+        else:
+            commands.append((line, _unquote(item)))
+    return commands
+
+
+def audit_bitbucket_pipelines(rel_path: str, text: str) -> list[Finding]:
+    """Audit literal Bitbucket steps; do not expand aliases or execute commands."""
+    rows = [(i, _strip_comment(raw).rstrip()) for i, raw in enumerate(text.splitlines(), start=1)]
+    rows = [(i, raw) for i, raw in rows if raw.strip()]
+
+    def configured(val: str) -> bool:
+        return _unquote(val).lower() not in {"", "null", "~", "[]", "{}"}
+
+    global_max_time = False
+    for idx, (_, raw) in enumerate(rows):
+        kv = _split_kv(raw)
+        if _indent(raw) == 0 and kv and kv[0] == "options":
+            end = next((i for i in range(idx + 1, len(rows)) if _indent(rows[i][1]) == 0), len(rows))
+            opts = _bitbucket_properties(rows[idx + 1 : end])
+            global_max_time = (
+                configured(_parse_inline_map(kv[1]).get("max-time", ""))
+                or configured(opts.get("max-time", (0, "", []))[1])
+            )
+            break
+
+    findings: list[Finding] = []
+    for idx, (line, raw) in enumerate(rows):
+        if not re.match(r"^\s*-\s+step\s*:\s*(?:&[\w.-]+)?\s*$", raw):
+            continue  # Alias references are not independent literal step bodies.
+        end = next(
+            (i for i in range(idx + 1, len(rows)) if _indent(rows[i][1]) <= _indent(raw)),
+            len(rows),
+        )
+        props = _bitbucket_properties(rows[idx + 1 : end])
+        if "script" not in props:
+            continue
+        name = _unquote(props.get("name", (0, "", []))[1]) or f"step at line {line}"
+        commands = _bitbucket_commands(props["script"])
+        body = "\n".join(cmd for _, cmd in commands)
+        is_test = bool(TEST_CMD_RE.search(body) or JS_TS_TEST_CMD_RE.search(body))
+        is_build = bool(FRONTEND_BUILD_CMD_RE.search(body) or _BITBUCKET_BUILD_RE.search(body))
+        cache = props.get("caches", (0, "", []))
+        has_cache = configured(cache[1]) or any(
+            item.strip().startswith("- ") and configured(item.strip()[2:]) for _, item in cache[2]
+        )
+        has_timeout = global_max_time or configured(props.get("max-time", (0, "", []))[1])
+
+        def add(rule: str, severity: str, at: int, message: str, fix: str) -> None:
+            findings.append(Finding(rule, severity, rel_path, at, name, message, fix))
+
+        if not has_cache and (is_test or is_build or _BITBUCKET_INSTALL_RE.search(body)):
+            add("bitbucket-missing-cache", "medium", line,
+                f"Bitbucket step `{name}` installs dependencies or runs tests/builds without configured `caches:`.",
+                "Add a built-in or lockfile-keyed custom dependency cache to this step.")
+        if not has_timeout and (is_test or is_build):
+            add("bitbucket-missing-max-time", "low", line,
+                f"Bitbucket test/build step `{name}` has no step or global `max-time:`.",
+                "Set a suitable `max-time:` for this step or under top-level options.")
+        for at, cmd in commands:
+            if (TEST_CMD_RE.search(cmd) or JS_TS_TEST_CMD_RE.search(cmd)) and MASKED_FAILURE_RE.search(cmd):
+                add("ci-masked-failure", "high", at,
+                    f"Test command in `{name}` swallows failure with `|| true` / `; true`.",
+                    "Remove the failure mask so failing tests fail the pipeline.")
+            if re.search(r"\bgo\s+test\b[^\n]*-count=1\b", cmd):
+                add("go-test-count-1", "high", at,
+                    f"Step `{name}` passes `-count=1` to `go test`, busting the test result cache.",
+                    "Drop global `-count=1` so unchanged package test results can be cached.")
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Dockerfile Layer Order & BuildKit Cache Auditor
 # ---------------------------------------------------------------------------
 
@@ -2770,6 +2894,13 @@ def audit_repo(root: Path, *, ignore_rules: set[str] | None = None) -> dict[str,
             gitlab_opaque_includes += opq
             scanned.extend(gl_files)
 
+    # Bitbucket Pipelines support (literal step bodies)
+    bitbucket = root / "bitbucket-pipelines.yml"
+    if bitbucket.is_file():
+        rel = bitbucket.relative_to(root).as_posix()
+        scanned.append(rel)
+        findings.extend(audit_bitbucket_pipelines(rel, bitbucket.read_text(encoding="utf-8", errors="ignore")))
+
     # Dockerfile support
     dockerfiles_scanned: list[str] = []
     has_root_dockerignore = (root / ".dockerignore").is_file()
@@ -2811,7 +2942,7 @@ def format_report(data: dict[str, Any]) -> str:
     scanned = data["workflows_scanned"]
     dockerfiles = data.get("dockerfiles_scanned", [])
     if not scanned and not dockerfiles:
-        lines.append("No GitHub Actions workflows, GitLab CI configs, or Dockerfiles found.")
+        lines.append("No GitHub Actions workflows, GitLab CI configs, Bitbucket Pipelines, or Dockerfiles found.")
         return "\n".join(lines)
 
     if scanned:
@@ -2840,7 +2971,7 @@ def format_report(data: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit GitHub Actions, GitLab CI, and Dockerfiles for high-signal CI bottlenecks."
+        description="Audit GitHub Actions, GitLab CI, Bitbucket Pipelines, and Dockerfiles for high-signal CI bottlenecks."
     )
     parser.add_argument(
         "path",

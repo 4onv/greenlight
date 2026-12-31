@@ -1,0 +1,21 @@
+- id: greenlight-verify
+  name: Greenlight test integrity gate
+  entry: greenlight-verify
+  args: [verify, --base, HEAD]
+  language: python
+  pass_filenames: false
+  always_run: true
+- id: greenlight-audit-ci
+  name: Greenlight CI audit
+  entry: greenlight-audit-ci
+  args: [--strict]
+  language: python
+  pass_filenames: false
+  always_run: true
+- id: greenlight-audit-tests
+  name: Greenlight test suite audit
+  entry: greenlight-audit-tests
+  args: [--strict]
+  language: python
+  pass_filenames: false
+  always_run: true

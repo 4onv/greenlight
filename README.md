@@ -76,6 +76,23 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
     mode: both # posts scorecard to Job Summary + blocks deleted/weakened assertions
 ```
 
+4. **Run the local checks with pre-commit:** add this to your `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/JaviCKP/greenlight
+    rev: "<tag-or-commit-containing-the-hook-manifest>"
+    hooks:
+      - id: greenlight-verify
+      - id: greenlight-audit-ci
+      - id: greenlight-audit-tests
+```
+
+Pin a real tag or commit containing the manifest, then run `pre-commit install`.
+Each hook scans the repository as a whole, rather than taking individual filenames.
+The integrity gate compares against `HEAD` (the last commit); the two audits use
+strict mode and can block a commit when their findings meet the strict criteria.
+
 ## Merged in the Wild
 
 **17 PRs merged upstream across 14 active open-source repositories (>492k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:

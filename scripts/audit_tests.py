@@ -120,6 +120,7 @@ JS_BRITTLE_COUNT_RE = re.compile(
 GO_PARALLEL_RE = re.compile(r"\bt\.Parallel\s*\(")
 GO_SETENV_RE = re.compile(r"\bt\.Setenv\s*\(")
 GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
+GO_SLEEP_RE = re.compile(r"\btime\.Sleep\s*\(")
 
 JAVA_SLEEP_RE = re.compile(r"\bThread\.sleep\s*\(")
 JAVA_DIRTIES_RE = re.compile(r"@DirtiesContext\b")
@@ -143,6 +144,7 @@ CPP_SKIP_RE = re.compile(
 CPP_SLEEP_RE = re.compile(r"\b(?:std::this_thread::sleep_for|u?sleep)\s*\(")
 
 RUST_IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
+RUST_SLEEP_RE = re.compile(r"\b(?:(?:std::)?thread::sleep|tokio::time::sleep)\s*\(")
 
 # Fallback regexes for Python files with syntax errors
 PY_FALLBACK_SLEEP_RE = re.compile(
@@ -843,9 +845,26 @@ def _audit_js_ts_file(
     return findings, uses_mocks
 
 
+def _audit_fixed_sleeps(
+    rel_path: str, text: str, pattern: re.Pattern[str], message: str, fix: str
+) -> list[Finding]:
+    # Avoid another lexical pass when the file has no potential sleep call.
+    if not pattern.search(text):
+        return []
+    code = _strip_c_style_comments(text, blank_strings=True)
+    return [
+        Finding(rule="fixed-sleep", severity="high", file=rel_path, line=idx, message=message, fix=fix)
+        for idx, line in enumerate(code.splitlines(), start=1)
+        if pattern.search(line)
+    ]
+
+
 def _audit_go_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text)
-    findings: list[Finding] = []
+    findings = _audit_fixed_sleeps(
+        rel_path, text, GO_SLEEP_RE, "Fixed wait in a Go test (`time.Sleep`).",
+        "Wait on a channel, use require.Eventually for a condition, or inject a controllable clock.",
+    )
     has_parallel = False
     first_setenv_line: int | None = None
 
@@ -962,7 +981,10 @@ def _audit_java_file(rel_path: str, text: str) -> list[Finding]:
 
 def _audit_rust_file(rel_path: str, text: str) -> list[Finding]:
     cleaned = _strip_c_style_comments(text)
-    findings: list[Finding] = []
+    findings = _audit_fixed_sleeps(
+        rel_path, text, RUST_SLEEP_RE, "Fixed wait in a Rust test (`thread::sleep` or `tokio::time::sleep`).",
+        "Use channels or condition-based waiting; for Tokio timer tests use a paused clock and advance it explicitly.",
+    )
 
     for idx, line in enumerate(cleaned.splitlines(), start=1):
         if not line.strip():

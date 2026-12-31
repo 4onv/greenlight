@@ -780,6 +780,39 @@ jobs:
 
 
 class AuditTestsSuiteTests(unittest.TestCase):
+    def test_fixed_sleep_go_and_rust_only_active_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "wait_test.go").write_text(
+                'package wait\nfunc TestWait(t *testing.T) {\n'
+                '    // time.Sleep(time.Second)\n'
+                '    /* time.Sleep(time.Second) */\n'
+                '    t.Log("time.Sleep(time.Second)")\n'
+                '    t.Log(`example\ntime.Sleep(time.Second)\n`)\n'
+                '    time.Sleep (time.Second)\n'
+                '    time.NewTimer(time.Second)\n}\n', encoding="utf-8"
+            )
+            (root / "tests" / "wait.rs").write_text(
+                '#[test]\nfn waits() {\n'
+                '    // thread::sleep(duration);\n'
+                '    /* std::thread::sleep(duration); */\n'
+                '    let example = "tokio::time::sleep(duration)";\n'
+                '    thread::sleep(duration);\n'
+                '    std::thread::sleep (duration);\n'
+                '    tokio::time::sleep(duration).await;\n'
+                '    tokio::time::sleep_until(deadline).await;\n}\n', encoding="utf-8"
+            )
+            findings = audit_tests.audit_tests(root)["findings"]
+            self.assertCountEqual(
+                [(f["file"], f["line"], f["rule"], f["severity"]) for f in findings],
+                [("wait_test.go", 9, "fixed-sleep", "high"),
+                 ("tests/wait.rs", 6, "fixed-sleep", "high"),
+                 ("tests/wait.rs", 7, "fixed-sleep", "high"),
+                 ("tests/wait.rs", 8, "fixed-sleep", "high")],
+            )
+            self.assertTrue(all(f["fix"] for f in findings))
+
     def test_jvm_audit_handles_kotlin_and_junit4_ignore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1271,6 +1271,18 @@ def format_report(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+
+RULE_CATALOG: dict[str, tuple[str, str]] = {
+    "brittle-magic-count": ('medium', 'Test asserts a hard-coded count that breaks on unrelated additions.'),
+    "cold-subprocess": ('high', 'Test launches a cold subprocess instead of reusing an in-process call.'),
+    "fixed-sleep": ('high', 'Test uses a fixed sleep instead of event/condition synchronization.'),
+    "focused-test": ('high', 'Focused test marker (.only / fit / fdescribe) left in the suite.'),
+    "go-setenv-with-parallel": ('high', 't.Setenv used in a parallel Go test.'),
+    "per-test-browser-launch": ('high', 'Browser launched per test instead of reused across the suite.'),
+    "skipped-test": ('info', 'Skipped or xfailed test left in the suite.'),
+    "spring-dirties-context": ('high', '@DirtiesContext reloads the Spring context between tests.'),
+}
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Static test-suite scanner for speed, flakiness, and brittle-test antipatterns."
@@ -1287,12 +1299,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit machine-readable JSON output.",
     )
     parser.add_argument(
+        "--list-rules",
+        action="store_true",
+        help="List static test-audit rule IDs, severities and descriptions, then exit 0.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit with code 1 if any high-severity findings are reported.",
     )
     greenlight_config.add_ignore_options(parser)
     args = parser.parse_args(argv)
+    if args.list_rules:
+        rows = [
+            {"rule": rule, "severity": sev, "description": desc}
+            for rule, (sev, desc) in sorted(RULE_CATALOG.items())
+        ]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['rule']:40s} {row['severity']:8s} {row['description']}")
+        return 0
 
     target = Path(args.path)
     if not target.exists():

@@ -154,6 +154,9 @@ _SPARSE_CHECKOUT_PATTERNS: tuple[str, ...] = (
     "**/*Test.php",
     "**/*_test.dart",
     "**/*_test.exs",
+    "**/*_spec.rb",
+    "**/*_test.rb",
+    "**/test_*.rb",
     "**/tests/**",
 )
 

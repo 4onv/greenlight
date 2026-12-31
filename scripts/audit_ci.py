@@ -670,6 +670,13 @@ JS_TS_TEST_CMD_RE = re.compile(
     r"\b(?:vitest|jest|playwright\s+test|cypress|mocha|ava|bun\s+test|pnpm\s+(?:run\s+)?test|npm\s+(?:run\s+)?test|yarn\s+test)\b",
     re.I,
 )
+HISTORY_CONSUMER_RE = re.compile(
+    r"\b(?:git\s+(?:log|diff|blame|describe|rev-list|merge-base)|"
+    r"vitest\s+--changed|jest\s+--changedSince|playwright\s+--only-changed|"
+    r"turbo\s+--affected|nx\s+affected|verify_integrity\.py|"
+    r"paths-filter|changed-files|codecov|sonar|changesets|semantic-release|goreleaser)\b",
+    re.I,
+)
 GATE_OR_RELEASE_JOB_RE = re.compile(
     r"(?:^|[-_ ])(?:release|publish|deploy|sign|upload|merge|gate|summary|status|all[-_ ]?green|ci[-_ ]?pass|check|promote|notify|tag|package|dist|announce|backport)(?:$|[-_ ])",
     re.I,
@@ -1967,6 +1974,34 @@ def _audit_job_caches_and_footguns(
                         job=job.job_id,
                         message=f"Job `{job.job_id}` sets inline `NODE_OPTIONS` heap cap `--max-old-space-size={inline_heap.group(1)}` for `vitest`.",
                         fix="Drop the tight `--max-old-space-size` cap and size Vitest `maxWorkers` to container RAM headroom instead.",
+                    )
+                )
+
+    # 5z. actions/checkout with fetch-depth: 0 on PR/push test or build jobs
+    if not is_release_job and (TEST_CMD_RE.search(all_runs) or FRONTEND_BUILD_CMD_RE.search(all_runs)):
+        has_history_consumer = bool(HISTORY_CONSUMER_RE.search(all_runs)) or any(
+            HISTORY_CONSUMER_RE.search(u) for u in all_uses
+        )
+        if not has_history_consumer:
+            checkout_step = next(
+                (
+                    s
+                    for s in expanded_steps
+                    if "actions/checkout" in s.uses.lower()
+                    and str(s.with_map.get("fetch-depth", "")).strip().strip("\"'") == "0"
+                ),
+                None,
+            )
+            if checkout_step is not None:
+                findings.append(
+                    Finding(
+                        rule="checkout-full-history-in-pr",
+                        severity="low",
+                        file=wf.path,
+                        line=checkout_step.line,
+                        job=job.job_id,
+                        message=f"Job `{job.job_id}` checks out full git history (`fetch-depth: 0`) for test/build commands that do not inspect history.",
+                        fix="Omit `fetch-depth: 0` to use the shallow default (`fetch-depth: 1`), or move history-dependent checks to a dedicated job.",
                     )
                 )
 

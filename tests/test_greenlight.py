@@ -154,6 +154,45 @@ class ManifestAndContentTests(unittest.TestCase):
         self.assertEqual(entry["source"], "./")
         self.assertEqual(entry["repository"], EXPECTED_REPO_URL)
 
+    def test_pre_commit_hooks_match_package_scripts(self) -> None:
+        manifest = REPO_ROOT / ".pre-commit-hooks.yaml"
+        self.assertTrue(manifest.is_file())
+        text = manifest.read_text(encoding="utf-8")
+        expected = {
+            "greenlight-verify": "[verify, --base, HEAD]",
+            "greenlight-audit-ci": "[--strict]",
+            "greenlight-audit-tests": "[--strict]",
+        }
+        # Check the deliberately flat YAML manifest without adding PyYAML
+        # to the zero-dependency self-tests.
+        blocks = re.split(r"(?m)^- id: ", text.strip())
+        self.assertEqual(blocks[0], "")
+        hooks = {}
+        scripts = (
+            (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+            .split("[project.scripts]", 1)[1]
+            .split("[", 1)[0]
+        )
+        for block in blocks[1:]:
+            hook_id, *lines = block.splitlines()
+            fields = {}
+            for line in lines:
+                self.assertTrue(line.startswith("  "), line)
+                key, separator, value = line.strip().partition(": ")
+                self.assertEqual(separator, ": ", line)
+                self.assertNotIn(key, fields)
+                fields[key] = value
+            self.assertNotIn(hook_id, hooks)
+            hooks[hook_id] = fields
+            self.assertTrue(fields["name"])
+            self.assertEqual(fields["entry"], hook_id)
+            self.assertRegex(scripts, rf"(?m)^{re.escape(hook_id)}\s*=\s*")
+            self.assertEqual(fields["language"], "python")
+            self.assertEqual(fields["pass_filenames"], "false")
+            self.assertEqual(fields["always_run"], "true")
+            self.assertEqual(fields["args"], expected[hook_id])
+        self.assertEqual(set(hooks), set(expected))
+
     def test_skills_frontmatter_and_line_budget(self) -> None:
         skills_dir = REPO_ROOT / "skills"
         skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir())

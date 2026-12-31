@@ -5381,6 +5381,108 @@ class PhpTestFiles(unittest.TestCase):
         self.assertEqual(metrics["skips"], 1)
 
 
+class RubyTestFiles(unittest.TestCase):
+    CODE = (
+        "RSpec.describe Cart do\n"
+        "  it 'totals' do\n"
+        "    sleep 1\n"
+        "    expect(total).to eq(3)\n"
+        "    expect(ok).to be_truthy\n"
+        "  end\n"
+        "  xit 'later' do\n"
+        "  end\n"
+        "  fit 'focused' do\n"
+        "    Kernel.sleep(1)\n"
+        "  end\n"
+        "  it 'pending one' do\n"
+        "    pending 'later'\n"
+        "  end\n"
+        "end\n"
+        "class CartTest < Minitest::Test\n"
+        "  def test_total\n"
+        "    assert_equal 3, total\n"
+        "    assert ok\n"
+        "  end\n"
+        "  def test_skip\n"
+        "    skip 'flaky'\n"
+        "  end\n"
+        "end\n"
+    )
+    EXAMPLES = (
+        "# sleep 9; xit 'no'\n"
+        "=begin\n"
+        "sleep 9\n"
+        "fit 'no'\n"
+        "=end\n"
+        "x = 'sleep 9; fit'\n"
+        "obj.sleep(1)\n"
+        "hash = '#'; skip 'real'\n"
+    )
+
+    def test_audit_ruby_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cart_spec.rb").write_text(self.CODE, encoding="utf-8")
+            (root / "cart.rb").write_text("sleep 1", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["ruby"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [
+                (3, "fixed-sleep"), (10, "fixed-sleep"),
+                (7, "skipped-test"), (13, "skipped-test"), (22, "skipped-test"),
+                (9, "focused-test"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_skips_and_only(self) -> None:
+        for pattern in ("**/*_spec.rb", "**/*_test.rb", "**/test_*.rb"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("cart_spec.rb")), "ruby")
+        self.assertEqual(audit_tests.classify_test_file(Path("test_cart.rb")), "ruby")
+        self.assertEqual(guardrail_hook.classify_file("cart_test.rb"), "test")
+        kind, metrics = verify_integrity.measure_text("cart_spec.rb", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (6, 4, 2, 3, 1))
+        self.assertIsNone(verify_integrity.measure_text("cart.rb", self.CODE))
+
+    def test_hook_flags_skips_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "cart_spec.rb", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            "xit 'later' do", "fit 'focused' do", "skip 'flaky'", "pending 'later'",
+            "sleep 1", "Kernel.sleep(1)", "it 'x', focus: true do",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", "it 'totals' do\nend"))
+        self.assertIn(
+            "weakened assertions",
+            edit("expect(ok).to be_truthy", "expect(total).to eq(3)"),
+        )
+        self.assertIn(
+            "weakened assertions",
+            edit("assert ok", "assert_equal 3, total"),
+        )
+
+    def test_ignore_comments_strings_and_block_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cart_spec.rb"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(8, "skipped-test")],
+        )
+
 class JsFocusSkipFalsePositiveTests(unittest.TestCase):
     """`fit(` and `{ only|skip|todo }` only count where they focus or skip a test.
 

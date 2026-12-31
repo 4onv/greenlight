@@ -2,7 +2,7 @@
 """Anti-cheat PostToolUse guardrail hook for Greenlight (Rule #2).
 
 Reads the Claude Code hook JSON payload from stdin and inspects:
-  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP):
+  1. Test files (Python, JS/TS, Go, Java/Kotlin, C#, C++, Rust, PHP, Ruby):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
        `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
@@ -73,6 +73,7 @@ GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 RUST_TEST_NAME_RE = re.compile(r"^.+_test\.rs$")
 PHP_TEST_RE = re.compile(r"^.+Test\.php$")
+RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
 
 RUNNER_CONFIG_RE = re.compile(
     r"^(?:playwright\.config\..+|vitest\.config\..+|jest\.config\..+|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|nextest\.toml)$",
@@ -124,6 +125,7 @@ def classify_file(file_path: str) -> str | None:
         or (name.endswith((".cc", ".cpp")) and name.endswith(_audit_tests().CPP_TEST_SUFFIXES))
         or RUST_TEST_NAME_RE.match(name)
         or PHP_TEST_RE.match(name)
+        or RUBY_TEST_RE.match(name)
     ):
         return "test"
     if path.suffix == ".rs" and "tests" in path.parts[:-1]:
@@ -204,6 +206,11 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("->only(", re.compile(r"->only\s*\(")),
     ("sleep(", re.compile(r"(?<![\w$>:-])\\?sleep\s*\(")),
     ("usleep(", re.compile(r"(?<![\w$>:-])\\?usleep\s*\(")),
+    # RSpec / Minitest skips, focus, and fixed sleeps
+    ("xit/xdescribe/xcontext", re.compile(r"\b(?:xit|xdescribe|xcontext)\b")),
+    ("skip/pending", re.compile(r"(?<![\w.])(?:skip|pending)(?=\s|\(|$)", re.M)),
+    ("fit/fdescribe/fcontext", re.compile(r"\b(?:fit|fdescribe|fcontext)\b")),
+    ("focus: true", re.compile(r"\bfocus:\s*true\b")),
     # Vacuous assertions & early bare return in tests
     ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
     ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
@@ -280,6 +287,9 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "php": re.compile(
         r"(?:(?:->|::)assert[A-Z]\w*\s*\(|(?:->|::)expectException\w*\s*\(|\bexpect\s*\()",
     ),
+    "rb": re.compile(
+        r"(?:\bexpect\s*\(|\bassert(?:_\w+)?\b|\brefute(?:_\w+)?\b)",
+    ),
 }
 
 STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -311,6 +321,11 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
         r"|MatchesRegularExpression|FileEquals|JsonStringEqualsJsonString)\s*\("
         r"|->(?:toBe|toEqual|toBeTrue|toBeFalse|toHaveCount|toContain|toMatch|toStartWith|toEndWith)\s*\()",
     ),
+    "rb": re.compile(
+        r"(?:\.to\s+(?:eq|eql|equal|include|match|raise_error|have_attributes)\b"
+        r"|\.not_to\s+(?:eq|eql|equal|include|match)\b"
+        r"|\bassert_(?:equal|in_delta|in_epsilon|includes|match|raises|same|instance_of|kind_of)\b)",
+    ),
 }
 
 TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
@@ -329,6 +344,12 @@ TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?:^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+test\w*\s*\("
         r"|#\[\s*(?:\\?\w+\\)*Test\b"
         r"|^\s*(?:test|it)\s*\()"
+    ),
+    # RSpec examples and Minitest methods / spec-style test blocks.
+    "rb": re.compile(
+        r"(?:^\s*(?:it|xit|fit|specify|example|scenario)\b"
+        r"|^\s*def\s+test_\w+"
+        r"|^\s*test\s+[\"'])"
     ),
 }
 
@@ -349,6 +370,8 @@ def _lang_for_test_file(file_path: str) -> str:
         return "rs"
     if low.endswith(".php"):
         return "php"
+    if low.endswith(".rb"):
+        return "rb"
     return "js"
 
 
@@ -1124,7 +1147,7 @@ def _analyze_file_edits(
     ``full_text`` is the whole file after the edit, when it can be read: it tells a local
     `fit` helper or a `node:test` file from Jasmine/Jest focus.
     """
-    is_hash = file_path.lower().endswith((".py", ".yml", ".yaml", ".toml", ".ini", ".cfg"))
+    is_hash = file_path.lower().endswith((".py", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".rb"))
     hits: list[str] = []
 
     def add_hit(label: str) -> None:
@@ -1157,7 +1180,7 @@ def _analyze_file_edits(
         old_tests = new_tests = 0
         has_old_context = False
         js = _audit_tests() if lang == "js" else None
-        c_family = _audit_tests() if lang in {"cs", "cpp", "php"} else None
+        c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb"} else None
         if c_family is not None:
             if lang == "cpp":
                 skip_re, sleep_re = c_family.CPP_SKIP_RE, c_family.CPP_SLEEP_RE
@@ -1165,6 +1188,9 @@ def _analyze_file_edits(
             elif lang == "php":
                 skip_re, sleep_re = c_family.PHP_SKIP_RE, c_family.PHP_SLEEP_RE
                 skip_label = "PHP test skip or incomplete"
+            elif lang == "rb":
+                skip_re, sleep_re = c_family.RUBY_SKIP_RE, c_family.RUBY_SLEEP_RE
+                skip_label = "Ruby test skip or pending"
             else:
                 skip_re, sleep_re = c_family.CSHARP_SKIP_RE, c_family.CSHARP_SLEEP_RE
                 skip_label = "C# test skip or ignore"
@@ -1183,10 +1209,10 @@ def _analyze_file_edits(
                     add_hit("cy.wait(")
             if c_family is not None:
                 old_s = c_family._strip_c_style_comments(
-                    old_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+                    old_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php", ruby=lang == "rb"
                 )
                 new_s = c_family._strip_c_style_comments(
-                    new_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php"
+                    new_s, blank_strings=True, cpp=lang == "cpp", php=lang == "php", ruby=lang == "rb"
                 )
                 # Compare whole snippets so wrapped attributes and macros keep their context.
                 if Counter(skip_re.findall(new_s)) - Counter(skip_re.findall(old_s)):

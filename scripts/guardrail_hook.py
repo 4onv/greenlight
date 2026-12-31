@@ -74,6 +74,7 @@ JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 RUST_TEST_NAME_RE = re.compile(r"^.+_test\.rs$")
 PHP_TEST_RE = re.compile(r"^.+Test\.php$")
 RUBY_TEST_RE = re.compile(r"^(?:.+_(?:spec|test)|test_.+)\.rb$")
+SCALA_TEST_RE = re.compile(r"^.+?(?:Spec|Test|Suite)\.scala$")
 SWIFT_TEST_RE = re.compile(r"^.+?Tests?\.swift$")
 
 RUNNER_CONFIG_RE = re.compile(
@@ -129,6 +130,7 @@ def classify_file(file_path: str) -> str | None:
         or PHP_TEST_RE.match(name)
         or name.endswith("_test.dart")
         or RUBY_TEST_RE.match(name)
+        or SCALA_TEST_RE.match(name)
         or SWIFT_TEST_RE.match(name)
     ):
         return "test"
@@ -297,6 +299,9 @@ ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "rb": re.compile(
         r"(?:\bexpect\s*\(|\bassert(?:_\w+)?\b|\brefute(?:_\w+)?\b)",
     ),
+    "scala": re.compile(
+        r"(?:\bassert(?:Equals|NotEquals)?\s*\(|\bassertThrows\b|\bshould(?:Be|Equal)?\b|\bmust(?:Be|Equal)?\b|\bintercept\s*\[)",
+    ),
     "swift": re.compile(
         r"(?:\bXCTAssert\w*\s*\(|\bXCTFail\s*\(|#(?:expect|require)\s*\()",
     ),
@@ -344,6 +349,9 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
         r"|\.not_to\s+(?:eq|eql|equal|include|match)\b"
         r"|\bassert_(?:equal|in_delta|in_epsilon|includes|match|raises|same|instance_of|kind_of)\b)",
     ),
+    "scala": re.compile(
+        r"(?:\bassertEquals\s*\(|\bassertThrows\b|\bshouldBe\b|\bshould\s+equal\b|\bmustBe\b|\bmust\s+equal\b|\bintercept\s*\[)",
+    ),
     "swift": re.compile(
         r"(?:\bXCTAssert(?:Equal|NotEqual|Identical|NotIdentical|ThrowsError|NoThrow)\s*\("
         r"|#(?:expect|require)\s*\([^\n]*(?:==|!=))",
@@ -374,6 +382,11 @@ TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?:^\s*(?:it|xit|fit|specify|example|scenario)\b"
         r"|^\s*def\s+test_\w+"
         r"|^\s*test\s+[\"'])"
+    ),
+    # ScalaTest FlatSpec/AnyFunSuite and MUnit test definitions. String
+    # contents are blanked before counting, so `it should` / `in {` survive.
+    "scala": re.compile(
+        r"(?:^\s*test\s*\(|\bit\s+should\b|\bin\s*\{|^\s*ignore\s*\()"
     ),
     # XCTest methods and Swift Testing @Test functions. An @Test attribute
     # and its func are two lines for one test, so func only counts when its
@@ -406,6 +419,8 @@ def _lang_for_test_file(file_path: str) -> str:
         return "php"
     if low.endswith(".rb"):
         return "rb"
+    if low.endswith(".scala"):
+        return "scala"
     if low.endswith(".swift"):
         return "swift"
     return "js"
@@ -1216,7 +1231,7 @@ def _analyze_file_edits(
         old_tests = new_tests = 0
         has_old_context = False
         js = _audit_tests() if lang == "js" else None
-        c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb", "swift"} else None
+        c_family = _audit_tests() if lang in {"cs", "cpp", "php", "rb", "scala", "swift"} else None
         if lang == "elixir":
             exunit = _audit_tests()
             skip_re, sleep_re = exunit.EXUNIT_SKIP_RE, exunit.EXUNIT_SLEEP_RE
@@ -1231,6 +1246,9 @@ def _analyze_file_edits(
             elif lang == "rb":
                 skip_re, sleep_re = c_family.RUBY_SKIP_RE, c_family.RUBY_SLEEP_RE
                 skip_label = "Ruby test skip or pending"
+            elif lang == "scala":
+                skip_re, sleep_re = c_family.SCALA_SKIP_RE, c_family.SCALA_SLEEP_RE
+                skip_label = "Scala test ignore"
             elif lang == "swift":
                 skip_re, sleep_re = c_family.SWIFT_SKIP_RE, c_family.SWIFT_SLEEP_RE
                 skip_label = "Swift test skip"

@@ -6082,6 +6082,94 @@ class RubyTestFiles(unittest.TestCase):
             [(8, "skipped-test")],
         )
 
+class ScalaTestFiles(unittest.TestCase):
+    CODE = (
+        "class CartSpec extends AnyFlatSpec {\n"
+        "  \"Cart\" should \"total\" in {\n"
+        "    Thread.sleep(100)\n"
+        "    total shouldBe 3\n"
+        "    ok shouldBe true\n"
+        "  }\n"
+        "  it should \"later\" ignore {\n"
+        "  }\n"
+        "  ignore(\"pending\") {\n"
+        "  }\n"
+        "}\n"
+        "class CartSuite extends munit.FunSuite {\n"
+        "  test(\"total\") {\n"
+        "    assertEquals(total, 3)\n"
+        "    assert(ok)\n"
+        "  }\n"
+        "  test(\"skip\".ignore) {\n"
+        "  }\n"
+        "}\n"
+    )
+    EXAMPLES = (
+        "// Thread.sleep(9); ignore(\"no\")\n"
+        "/* Thread.sleep(9) */\n"
+        "val s = \"Thread.sleep(9); ignore\"\n"
+        "val t = \"x\"; ignore(\"real\")\n"
+    )
+
+    def test_audit_scala_stack_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "CartSpec.scala").write_text(self.CODE, encoding="utf-8")
+            (root / "Cart.scala").write_text("Thread.sleep(1)", encoding="utf-8")
+            report = audit_tests.audit_tests(root)
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual(report["scanned_by_stack"]["scala"], 1)
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [
+                (3, "fixed-sleep"),
+                (7, "skipped-test"), (9, "skipped-test"), (17, "skipped-test"),
+            ],
+        )
+
+    def test_integrity_counts_definitions_assertions_and_skips(self) -> None:
+        for pattern in ("**/*Spec.scala", "**/*Test.scala", "**/*Suite.scala"):
+            self.assertIn(pattern, greenlight._SPARSE_CHECKOUT_PATTERNS)
+        self.assertEqual(audit_tests.classify_test_file(Path("CartSpec.scala")), "scala")
+        self.assertEqual(guardrail_hook.classify_file("CartSuite.scala"), "test")
+        kind, metrics = verify_integrity.measure_text("CartSpec.scala", self.CODE)
+        self.assertEqual(kind, "test")
+        counts = tuple(
+            metrics[k] for k in ("tests", "assertions", "strict_assertions", "skips", "only")
+        )
+        self.assertEqual(counts, (5, 6, 3, 3, 0))
+        self.assertIsNone(verify_integrity.measure_text("Cart.scala", self.CODE))
+
+    def test_hook_flags_ignores_waits_and_weaker_tests(self) -> None:
+        def edit(new: str, old: str = "") -> str:
+            return guardrail_hook.check_payload({
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "CartSpec.scala", "old_string": old, "new_string": new},
+            }) or ""
+
+        for code in (
+            'ignore("pending") {', 'it should "later" ignore {',
+            'test("skip".ignore) {', "Thread.sleep(100)",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(edit(code))
+        self.assertIn("deleted tests", edit("", 'test("total") {\n}'))
+        self.assertIn(
+            "weakened assertions",
+            edit("assert(ok)", "assertEquals(total, 3)"),
+        )
+
+    def test_ignore_comments_and_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "CartSpec.scala"
+            path.write_text(self.EXAMPLES, encoding="utf-8")
+            report = audit_tests.audit_tests(Path(tmp))
+        self.assertCountEqual(
+            [(f["line"], f["rule"]) for f in report["findings"]],
+            [(4, "skipped-test")],
+        )
+
+
 class SwiftTestFiles(unittest.TestCase):
     CODE = (
         "final class CartTests: XCTestCase {\n"

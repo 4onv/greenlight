@@ -264,6 +264,8 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     if lang == "rb":
         skips = len(audit_tests.RUBY_SKIP_RE.findall(cleaned))
         only = len(audit_tests.RUBY_ONLY_RE.findall(cleaned))
+    if lang == "scala":
+        skips = len(audit_tests.SCALA_SKIP_RE.findall(cleaned))
     if lang == "swift":
         skips = len(audit_tests.SWIFT_SKIP_RE.findall(cleaned))
 

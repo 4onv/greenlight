@@ -1566,6 +1566,7 @@ RULE_CATALOG: dict[str, tuple[str, str]] = {
     "skipped-test": ('info', 'Skipped or xfailed test left in the suite.'),
     "spring-dirties-context": ('high', '@DirtiesContext reloads the Spring context between tests.'),
     "uncached-yaml-load": ('medium', 'yaml.safe_load executed inside a loop in a test file.'),
+    "vacuous-assertion": ('medium', 'Assertion checks a literal true value and always passes.'),
 }
 
 def main(argv: list[str] | None = None) -> int:
